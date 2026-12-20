@@ -19,3 +19,10 @@
 - **Modifiche Add-on / Backend** (`backend/`, `ha_agy_bridge/`): aggiornare in modo sincrono la versione in `ha_agy_bridge/config.yaml`, `pyproject.toml` e `backend/src/ha_agy_bridge/__init__.py`, e aggiungere una voce chiara in `ha_agy_bridge/CHANGELOG.md` (necessario per il tag GHCR e il rilevamento dell'update su HAOS Supervisor).
 - **Modifiche Custom Integration** (`custom_components/ha_agy_bridge/`): aggiornare `version` in `custom_components/ha_agy_bridge/manifest.json`, aggiornare `ha_agy_bridge/CHANGELOG.md` (o le note di rilascio) e creare una GitHub Release/tag `vX.Y.Z` quando si pubblica una release per HACS.
 - **Modifiche solo docs / test / CI**: nessun bump di versione obbligatorio salvo rilascio di una nuova release.
+
+## Allineamento Documentazione (Obbligatorio)
+- Ad ogni aggiornamento di funzionalità, bugfix rilevante o prima di ogni `git push`, verificare e aggiornare **sempre** la documentazione affinché rifletta lo stato reale del repository:
+  - `docs/roadmap.md` (spostare in *Completato* ciò che è rilasciato e aggiornare i *Prossimi Step*).
+  - `README.md` e `README.it.md` (funzionalità, opzioni, entità HA, workflow CI/release).
+  - `ha_agy_bridge/CHANGELOG.md` (voce per ogni nuova versione o modifica utente).
+- Non considerare concluso un push o una release se `docs/` o i `README` restano disallineati rispetto al codice rilasciato.

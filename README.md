@@ -20,13 +20,20 @@
 - **Low-Latency Warm Pool**: keeps isolated `agy` slots pre-warmed for fast voice responses in Home Assistant Assist.
 - **Ingress Web Dashboard**: interactive Google OAuth login (`agy login --no-browser`), live Warm Pool status, model list, API Key copy, and CLI updater right inside Home Assistant.
 - **mDNS Auto-Discovery (`_ha-agy-bridge._tcp.local.`)**: automatic discovery in *Settings → Devices & services* (no secrets broadcast over the network).
-- **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`)**: works with Home Assistant Assist and any OpenAI-compatible client (both SSE streaming and non-streaming).
+- **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`, `/health`)**: works with Home Assistant Assist and any OpenAI-compatible client (both SSE streaming and non-streaming).
+- **Native Home Assistant LLM API & Real-Time SSE Streaming**: controls exposed entities via Assist (or other registered LLM APIs) using native `ChatLog` streaming deltas (`_attr_supports_streaming = True`, tool calling loop up to 10 iterations) and a configurable `llm_hass_api` selector.
+- **Structured AI Task (`GENERATE_DATA`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation) for Home Assistant AI automations.
+- **Bridge Diagnostics & Status Entities**: diagnostic entities (`connected`, `authenticated`, `ready_slots`, `active_model`) polling `/health` every 30s plus native HA diagnostics export with automatic `api_key` redaction.
+- **Automated CI/CD & HACS Releases**: GitHub Actions builds multi-arch GHCR images on `main` and automatically creates GitHub Releases from `ha_agy_bridge/CHANGELOG.md` on `v*` tags.
 
 ```text
-Home Assistant (Assist / Voice)
+Home Assistant (Assist / Voice / AI Task)
   └── Custom Integration (ha_agy_bridge)
         ├── mDNS Auto-Discovery (_ha-agy-bridge._tcp.local.)
-        └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models)
+        ├── Conversation (SSE streaming + native ChatLog tool calling)
+        ├── AI Task (GENERATE_DATA + structured JSON validation)
+        ├── Diagnostic Entities (connected, authenticated, ready_slots, active_model)
+        └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models, GET /health)
               │
               ▼
 HA-Agy-Bridge Add-on (HAOS or Docker Compose)
@@ -96,11 +103,12 @@ Configurable under **Settings → Add-ons → HA-Agy-Bridge → Configuration**:
 | `update_policy` | `manual` | `agy` CLI update policy: `manual`, `nightly`, `on_start`. |
 | `log_level` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
-### Model Selection & System Prompt (HA Integration)
+### Model Selection, System Prompt & Home Assistant Control (HA Integration)
 
 Under **Settings → Devices & services → Antigravity Bridge → Configure**, you can:
 - Select any model dynamically returned by `GET /v1/models` (`gemini-helium-low` is recommended for low-latency voice).
 - Set an optional **System Prompt** for Assist conversations.
+- Choose which Home Assistant LLM APIs (**Control Home Assistant**, `llm_hass_api`) the agent can invoke (defaults to `Assist`; leave empty for chat-only mode).
 
 ### `agy` CLI Update Policies (`update_policy`)
 
