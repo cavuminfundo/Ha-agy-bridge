@@ -1,6 +1,8 @@
 name: HA-Agy-Bridge
 version: "0.1.0"
 slug: ha_agy_bridge
+url: "https://github.com/cavuminfundo/ha-agy-bridge"
+image: "ghcr.io/cavuminfundo/ha-agy-bridge-{arch}"
 description: OpenAI-compatible bridge wrapping the Antigravity (agy) CLI with a warm process pool
 arch:
   - amd64
