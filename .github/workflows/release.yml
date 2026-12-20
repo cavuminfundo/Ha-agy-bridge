@@ -1,0 +1,64 @@
+name: Create GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v0.3.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag and extract changelog notes
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
+          assert re.fullmatch(r"v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?", tag), f"Invalid tag: {tag!r}"
+          version = tag.removeprefix("v")
+
+          changelog = pathlib.Path("ha_agy_bridge/CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^##\s+v?{re.escape(version)}\s*$(.*?)(?=^##\s+|\Z)", re.M | re.S)
+          match = pattern.search(changelog)
+          notes = match.group(1).strip() if match else ""
+          pathlib.Path("release_notes.md").write_text(notes + ("\n" if notes else ""), encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"has_notes={'true' if notes else 'false'}\n")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          HAS_NOTES: ${{ steps.meta.outputs.has_notes }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$HAS_NOTES" = "true" ]; then
+              gh release edit "$TAG" --notes-file release_notes.md
+            fi
+          elif [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
