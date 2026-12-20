@@ -8,6 +8,12 @@ from typing import Any
 
 import pytest
 
+from custom_components.ha_agy_bridge.ai_task import (
+    extract_chat_log_messages,
+    extract_reply_text,
+    format_structure_instruction,
+    parse_structured_json,
+)
 from custom_components.ha_agy_bridge.client import (
     AgyAuthError,
     AgyBridgeClient,
@@ -265,3 +271,283 @@ def test_integration_metadata_and_translations() -> None:
         assert "invalid_auth" in data["config"]["error"]
         assert "cannot_connect" in data["config"]["error"]
         assert "init" in data["options"]["step"]
+
+
+def test_ai_task_extract_reply_text() -> None:
+    assert extract_reply_text({"choices": [{"message": {"content": "  ciao  "}}]}) == "ciao"
+    assert (
+        extract_reply_text(
+            {"choices": [{"message": {"content": [{"text": "a"}, {"text": "b"}]}}]}
+        )
+        == "ab"
+    )
+    assert extract_reply_text({}) == ""
+    assert extract_reply_text({"choices": []}) == ""
+
+
+def test_ai_task_extract_chat_log_messages() -> None:
+    class _Item:
+        def __init__(self, role: str, content: str) -> None:
+            self.role = role
+            self.content = content
+
+    class _Log:
+        def __init__(self, content: list[Any]) -> None:
+            self.content = content
+
+    messages = extract_chat_log_messages(
+        _Log(
+            [
+                _Item("system", "Sei un assistente."),
+                _Item("user", "Riassumi i sensori."),
+                _Item("tool_result", "ignored"),
+                _Item("assistant", "Tutto regolare."),
+                _Item("user", "   "),
+            ]
+        )
+    )
+    assert messages == [
+        {"role": "system", "content": "Sei un assistente."},
+        {"role": "user", "content": "Riassumi i sensori."},
+        {"role": "assistant", "content": "Tutto regolare."},
+    ]
+
+    assert extract_chat_log_messages(_Log([]), fallback_instructions="  Fai un titolo  ") == [
+        {"role": "user", "content": "Fai un titolo"}
+    ]
+    assert extract_chat_log_messages(_Log([]), fallback_instructions=None) == []
+
+
+def test_ai_task_format_structure_instruction() -> None:
+    inst = format_structure_instruction({"title": {"type": "string"}})
+    assert "ONLY a valid JSON object" in inst
+    assert "title" in inst
+    assert "Schema:" in inst
+
+
+def test_ai_task_parse_structured_json() -> None:
+    assert parse_structured_json('{"title": "Luce sera"}') == {"title": "Luce sera"}
+    assert parse_structured_json('```json\n{"count": 3}\n```') == {"count": 3}
+    assert parse_structured_json('```\n{"ok": true}\n```') == {"ok": True}
+
+    with pytest.raises(ValueError):
+        parse_structured_json("not json")
+
+    with pytest.raises(ValueError):
+        parse_structured_json("[1, 2, 3]")
+
+
+def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Exception]]:
+    import enum
+    import sys
+    import types
+
+    ha_mod = types.ModuleType("homeassistant")
+    ha_const = types.ModuleType("homeassistant.const")
+
+    class _Platform(enum.Enum):
+        CONVERSATION = "conversation"
+        AI_TASK = "ai_task"
+
+    ha_const.Platform = _Platform
+
+    ha_components = types.ModuleType("homeassistant.components")
+    ha_ai_task = types.ModuleType("homeassistant.components.ai_task")
+
+    class _AITaskEntityFeature(enum.IntFlag):
+        GENERATE_DATA = 1
+
+    class _AITaskEntity:
+        entity_id = "ai_task.antigravity_bridge"
+
+    class _GenDataTask:
+        def __init__(
+            self,
+            name: str,
+            instructions: str | None = "",
+            structure: Any = None,
+        ) -> None:
+            self.name = name
+            self.instructions = instructions
+            self.structure = structure
+
+    class _GenDataTaskResult:
+        def __init__(self, conversation_id: str, data: Any) -> None:
+            self.conversation_id = conversation_id
+            self.data = data
+
+    ha_ai_task.AITaskEntityFeature = _AITaskEntityFeature
+    ha_ai_task.AITaskEntity = _AITaskEntity
+    ha_ai_task.GenDataTask = _GenDataTask
+    ha_ai_task.GenDataTaskResult = _GenDataTaskResult
+
+    ha_conversation = types.ModuleType("homeassistant.components.conversation")
+
+    class _AssistantContent:
+        def __init__(self, agent_id: str, content: str) -> None:
+            self.agent_id = agent_id
+            self.content = content
+
+    ha_conversation.AssistantContent = _AssistantContent
+    ha_conversation.ChatLog = object
+
+    ha_config_entries = types.ModuleType("homeassistant.config_entries")
+    ha_config_entries.ConfigEntry = object
+
+    ha_core = types.ModuleType("homeassistant.core")
+    ha_core.HomeAssistant = object
+
+    ha_exceptions = types.ModuleType("homeassistant.exceptions")
+
+    class _HomeAssistantError(Exception):
+        pass
+
+    ha_exceptions.HomeAssistantError = _HomeAssistantError
+
+    ha_helpers = types.ModuleType("homeassistant.helpers")
+    ha_device_registry = types.ModuleType("homeassistant.helpers.device_registry")
+
+    class _DeviceEntryType(enum.Enum):
+        SERVICE = "service"
+
+    class _DeviceInfo(dict):
+        pass
+
+    ha_device_registry.DeviceEntryType = _DeviceEntryType
+    ha_device_registry.DeviceInfo = _DeviceInfo
+
+    ha_entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
+    ha_entity_platform.AddEntitiesCallback = object
+
+    for name, mod in {
+        "homeassistant": ha_mod,
+        "homeassistant.const": ha_const,
+        "homeassistant.components": ha_components,
+        "homeassistant.components.ai_task": ha_ai_task,
+        "homeassistant.components.conversation": ha_conversation,
+        "homeassistant.config_entries": ha_config_entries,
+        "homeassistant.core": ha_core,
+        "homeassistant.exceptions": ha_exceptions,
+        "homeassistant.helpers": ha_helpers,
+        "homeassistant.helpers.device_registry": ha_device_registry,
+        "homeassistant.helpers.entity_platform": ha_entity_platform,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    return _Platform, _HomeAssistantError
+
+
+def _make_fake_chat_log(conversation_id: str = "conv-1", content: list[Any] | None = None) -> Any:
+    class _Msg:
+        def __init__(self, role: str, text: str) -> None:
+            self.role = role
+            self.content = text
+
+    class _ChatLog:
+        def __init__(self) -> None:
+            self.conversation_id = conversation_id
+            self.content = content if content is not None else [_Msg("user", "Suggerisci un nome.")]
+            self.added: list[Any] = []
+
+        def async_add_assistant_content_without_tools(self, item: Any) -> None:
+            self.added.append(item)
+
+    return _ChatLog()
+
+
+async def test_init_platforms_includes_ai_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    import custom_components.ha_agy_bridge as pkg
+
+    platform_enum, _ = _install_ha_stubs(monkeypatch)
+    try:
+        reloaded = importlib.reload(pkg)
+        assert platform_enum.CONVERSATION in reloaded.PLATFORMS
+        assert platform_enum.AI_TASK in reloaded.PLATFORMS
+    finally:
+        monkeypatch.undo()
+        importlib.reload(pkg)
+
+
+async def test_ai_task_entity_generate_data_and_errors(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+    import custom_components.ha_agy_bridge.ai_task as ai_task_mod
+
+    _, ha_error_cls = _install_ha_stubs(monkeypatch)
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+
+    class _Entry:
+        entry_id = "entry-42"
+        title = "Antigravity Bridge"
+        options = {"model": DEFAULT_MODEL}
+        runtime_data = client
+
+    try:
+        reloaded = importlib.reload(ai_task_mod)
+        entity = reloaded.AgyBridgeAITaskEntity(_Entry())
+        ha_ai_task = sys.modules["homeassistant.components.ai_task"]
+
+        # Unstructured text success
+        chat_log = _make_fake_chat_log()
+        result = await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="test", instructions=None, structure=None),
+            chat_log,
+        )
+        assert result.conversation_id == "conv-1"
+        assert result.data == "Luce soggiorno accesa."
+        assert len(chat_log.added) == 1
+        assert chat_log.added[0].content == "Luce soggiorno accesa."
+
+        # Structured JSON success (fenced JSON)
+        state.next_status = 200
+        state.next_body = {
+            "choices": [{"message": {"content": '```json\n{"title": "Notte"}\n```'}}]
+        }
+        chat_log_json = _make_fake_chat_log()
+        res_json = await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="json", instructions="x", structure={"title": {}}),
+            chat_log_json,
+        )
+        assert res_json.data == {"title": "Notte"}
+        assert len(chat_log_json.added) == 1
+
+        # Structured JSON invalid -> raises HomeAssistantError and does NOT mutate chat_log
+        state.next_status = 200
+        state.next_body = {"choices": [{"message": {"content": "not-json"}}]}
+        chat_log_bad = _make_fake_chat_log()
+        with pytest.raises(ha_error_cls, match="invalid JSON"):
+            await entity._async_generate_data(
+                ha_ai_task.GenDataTask(name="bad_json", instructions="x", structure={}),
+                chat_log_bad,
+            )
+        assert chat_log_bad.added == []
+
+        # Empty messages & instructions -> raises HomeAssistantError
+        with pytest.raises(ha_error_cls, match="No instructions"):
+            await entity._async_generate_data(
+                ha_ai_task.GenDataTask(name="empty_in", instructions=None, structure=None),
+                _make_fake_chat_log(content=[]),
+            )
+
+        # HTTP error mappings: 401, 429, 503, empty response
+        for status, body, pattern in (
+            (401, {"error": "bad key"}, "Authentication"),
+            (429, {"error": "slow down"}, "rate limit"),
+            (503, {"error": "down"}, "unavailable"),
+            (200, {"choices": [{"message": {"content": ""}}]}, "empty response"),
+        ):
+            state.next_status = status
+            state.next_body = body
+            with pytest.raises(ha_error_cls, match=pattern):
+                await entity._async_generate_data(
+                    ha_ai_task.GenDataTask(name=f"err-{status}", instructions="x", structure=None),
+                    _make_fake_chat_log(),
+                )
+    finally:
+        await client.close()
+        monkeypatch.undo()
+        importlib.reload(ai_task_mod)

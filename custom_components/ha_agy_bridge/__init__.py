@@ -9,6 +9,8 @@ try:
     from homeassistant.const import Platform
 
     PLATFORMS: list[Platform] = [Platform.CONVERSATION]
+    if hasattr(Platform, "AI_TASK"):
+        PLATFORMS.append(Platform.AI_TASK)
 except ImportError:  # Allows importing client/const in environments without Home Assistant installed.
     PLATFORMS = []  # type: ignore[assignment]
 
