@@ -259,3 +259,24 @@ async def test_login_flow_starts_server_and_pool_and_updates_work(tmp_path: Path
         assert logout_resp.json()["authenticated"] is False
         assert server_mgr.stopped == 1
         assert warm_pool.stopped == 1
+
+
+async def test_standalone_session_expires_after_ttl(tmp_path: Path) -> None:
+    import asyncio
+
+    token = secrets.token_urlsafe(24)
+    app = create_ingress_app(
+        _make_settings(tmp_path, token, standalone_mode=True),
+        FakeServerMgr(ServerState.RUNNING),  # type: ignore[arg-type]
+        FakeWarmPool(PoolState.RUNNING),  # type: ignore[arg-type]
+        FakeAuthMgr(authenticated=True),  # type: ignore[arg-type]
+        FakeUpdaterMgr(),  # type: ignore[arg-type]
+        session_ttl_s=0.05,
+    )
+
+    async with _client_for(app, "127.0.0.1") as client:
+        login = await client.post("/api/session", json={"api_key": token})
+        assert login.status_code == 200
+        assert (await client.get("/api/status")).status_code == 200
+        await asyncio.sleep(0.08)
+        assert (await client.get("/api/status")).status_code == 401

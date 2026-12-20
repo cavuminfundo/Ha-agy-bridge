@@ -196,6 +196,7 @@ class UpdaterManager:
     async def perform_update(self) -> UpdateResult:
         async with self._lock:
             previous_version = await self.get_current_version()
+            was_authenticated = (await self._auth_mgr.get_status()).authenticated
             bak = self._backup_path()
             backed_up = False
             server_started = False
@@ -216,16 +217,18 @@ class UpdaterManager:
                 if new_version is None:
                     raise RuntimeError("Updated agy binary failed --version check")
 
-                server_started = await self._server_mgr.start()
-                if not server_started:
-                    raise RuntimeError("agy server failed to start after update")
+                if was_authenticated:
+                    server_started = await self._server_mgr.start()
+                    if not server_started:
+                        raise RuntimeError("agy server failed to start after update")
+                    await self._warm_pool.resume()
 
-                await self._warm_pool.resume()
                 bak.unlink(missing_ok=True)
-                try:
-                    await self._auth_mgr.get_models(force_refresh=True)
-                except Exception as exc:
-                    logger.warning("Post-update model refresh failed: %s", exc)
+                if was_authenticated:
+                    try:
+                        await self._auth_mgr.get_models(force_refresh=True)
+                    except Exception as exc:
+                        logger.warning("Post-update model refresh failed: %s", exc)
                 return UpdateResult(
                     success=True,
                     previous_version=previous_version,
@@ -242,14 +245,15 @@ class UpdaterManager:
                 if backed_up and bak.exists():
                     os.replace(bak, self._settings.agy_bin)
                     rolled_back = True
-                try:
-                    await self._server_mgr.start()
-                except Exception:
-                    pass
-                try:
-                    await self._warm_pool.resume()
-                except Exception:
-                    pass
+                if was_authenticated:
+                    try:
+                        await self._server_mgr.start()
+                    except Exception:
+                        pass
+                    try:
+                        await self._warm_pool.resume()
+                    except Exception:
+                        pass
                 return UpdateResult(
                     success=False,
                     previous_version=previous_version,

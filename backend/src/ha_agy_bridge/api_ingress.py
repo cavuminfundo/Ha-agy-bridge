@@ -29,6 +29,7 @@ from .warm_pool import (
 
 SESSION_COOKIE = "ha_agy_session"
 _MAX_SESSIONS = 64
+_DEFAULT_SESSION_TTL_S = 24 * 3600.0
 _PUBLIC_STANDALONE_PATHS = frozenset({"/api/session", "/api/session/logout"})
 
 
@@ -51,9 +52,18 @@ def _mask_api_key(value: str) -> str:
     return f"{value[:4]}…{value[-4:]}"
 
 
-def _is_valid_session(cookie_token: str | None, active_sessions: OrderedDict[str, float]) -> bool:
+def _is_valid_session(
+    cookie_token: str | None,
+    active_sessions: OrderedDict[str, float],
+    *,
+    ttl_s: float = _DEFAULT_SESSION_TTL_S,
+) -> bool:
     if not cookie_token:
         return False
+    now = time.monotonic()
+    for stored_token, created_at in list(active_sessions.items()):
+        if (now - created_at) > ttl_s:
+            active_sessions.pop(stored_token, None)
     matched = False
     for stored_token in list(active_sessions.keys()):
         if hmac.compare_digest(cookie_token, stored_token):
@@ -67,6 +77,8 @@ def create_ingress_app(
     warm_pool: WarmPool,
     auth_mgr: AuthManager,
     updater_mgr: UpdaterManager,
+    *,
+    session_ttl_s: float = _DEFAULT_SESSION_TTL_S,
 ) -> FastAPI:
     app = FastAPI(title="HA-Agy-Bridge Ingress UI", version="0.1.0")
     expected_key = settings.api_key.get_secret_value()
@@ -88,7 +100,7 @@ def create_ingress_app(
             path = request.url.path
             if path.startswith("/api/") and path not in _PUBLIC_STANDALONE_PATHS:
                 cookie_token = request.cookies.get(SESSION_COOKIE)
-                if not _is_valid_session(cookie_token, active_sessions):
+                if not _is_valid_session(cookie_token, active_sessions, ttl_s=session_ttl_s):
                     return JSONResponse(status_code=401, content={"detail": "Authentication required"})
         return await call_next(request)
 
@@ -100,7 +112,7 @@ def create_ingress_app(
             raise HTTPException(status_code=401, detail="Invalid API key")
 
         token = secrets.token_urlsafe(32)
-        active_sessions[token] = time.time()
+        active_sessions[token] = time.monotonic()
         while len(active_sessions) > _MAX_SESSIONS:
             active_sessions.popitem(last=False)
 

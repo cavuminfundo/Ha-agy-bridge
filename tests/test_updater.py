@@ -8,7 +8,7 @@ import textwrap
 from pathlib import Path
 
 from ha_agy_bridge.agy_server import AgyServerManager
-from ha_agy_bridge.auth import AuthManager, ModelInfo
+from ha_agy_bridge.auth import AuthManager, AuthStatus, ModelInfo
 from ha_agy_bridge.config import Settings
 from ha_agy_bridge.updater import UpdaterManager, _extract_latest_from_json
 from ha_agy_bridge.warm_pool import WarmPool
@@ -409,3 +409,32 @@ async def test_auth_get_models_parses_tab_separated_output(tmp_path: Path) -> No
         ModelInfo(id="gemini-helium-low", display_name="Gemini Helium (Low)"),
         ModelInfo(id="gemini-4-neon-high", display_name="Gemini Neon (High)"),
     ]
+
+
+async def test_perform_update_skips_restart_when_unauthenticated(tmp_path: Path) -> None:
+    mode_file = tmp_path / "mode"
+    mode_file.write_text("ok", encoding="utf-8")
+    log_file = tmp_path / "agy.log"
+    agy_bin = tmp_path / "agy"
+    _write_fake_agy_binary(agy_bin, "1.6.1", mode_file, log_file)
+
+    settings = _make_settings(tmp_path, agy_bin)
+    events: list[str] = []
+
+    class _UnauthRecordingAuth(_RecordingAuth):
+        async def get_status(self) -> AuthStatus:
+            return AuthStatus(authenticated=False, detail="Not signed in")
+
+    server = _RecordingServer(settings, events)
+    pool = _RecordingPool(settings, events)
+    auth = _UnauthRecordingAuth(settings, events)
+    updater = UpdaterManager(settings, server, pool, auth)
+
+    result = await updater.perform_update()
+    assert result.success is True
+    assert result.new_version == "1.6.2"
+    assert result.rolled_back is False
+    assert not (tmp_path / "agy.bak").exists()
+    assert "server.start" not in events
+    assert "pool.resume" not in events
+    assert "get_models:True" not in events
