@@ -12,6 +12,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
+from ha_agy_bridge import __version__
+
 from .agy_server import AgyServerManager, ServerState
 from .auth import AuthManager
 from .config import Settings, validate_model
@@ -133,7 +135,7 @@ def create_openai_app(
     warm_pool: WarmPool,
     auth_mgr: AuthManager,
 ) -> FastAPI:
-    app = FastAPI(title="HA-Agy-Bridge OpenAI API", version="0.1.0")
+    app = FastAPI(title="HA-Agy-Bridge OpenAI API", version=__version__)
     expected_key = settings.api_key.get_secret_value()
 
     async def require_bearer(authorization: str | None = Header(default=None)) -> None:

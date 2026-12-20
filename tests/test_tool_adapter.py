@@ -108,3 +108,36 @@ def test_harmless_less_than_prefix_flushed_on_finalize() -> None:
 
     assert "".join(emitted) == "2 < 5 and <to"
     assert calls == []
+
+
+def test_tool_parser_normalizes_empty_whitespace_and_none_arguments() -> None:
+    parser = ToolStreamParser({"ping"})
+    raw = (
+        '<tool_call>{"name": "ping", "arguments": null}</tool_call>'
+        '<tool_call>{"name": "ping", "arguments": ""}</tool_call>'
+        '<tool_call>{"name": "ping", "arguments": "   "}</tool_call>'
+        '<tool_call>{"name": "ping"}</tool_call>'
+    )
+    emitted = parser.feed(raw)
+    trailing, calls = parser.finalize()
+    emitted.extend(trailing)
+
+    assert "".join(emitted) == ""
+    assert len(calls) == 4
+    assert [c.arguments_json for c in calls] == ["{}", "{}", "{}", "{}"]
+
+
+def test_tool_parser_rejects_non_dict_arguments() -> None:
+    parser = ToolStreamParser({"ping"})
+    raw = (
+        'A<tool_call>{"name": "ping", "arguments": [1, 2]}</tool_call>'
+        'B<tool_call>{"name": "ping", "arguments": 42}</tool_call>'
+        'C<tool_call>{"name": "ping", "arguments": true}</tool_call>'
+        'D<tool_call>{"name": "ping", "arguments": "[1, 2]"}</tool_call>E'
+    )
+    emitted = parser.feed(raw)
+    trailing, calls = parser.finalize()
+    emitted.extend(trailing)
+
+    assert "".join(emitted) == "ABCDE"
+    assert calls == []

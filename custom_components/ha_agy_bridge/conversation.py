@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping
+import json
 import logging
 from typing import Any, Literal
 
+import voluptuous_openapi
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import intent
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import llm
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import ulid
@@ -21,16 +24,17 @@ from .client import (
     AgyUnavailableError,
 )
 from .const import (
+    CONF_LLM_HASS_API,
     CONF_MODEL,
     CONF_SYSTEM_PROMPT,
+    DEFAULT_LLM_HASS_API,
     DEFAULT_MODEL,
     DEFAULT_SYSTEM_PROMPT,
     DOMAIN,
+    MAX_TOOL_ITERATIONS,
 )
 
 _LOGGER = logging.getLogger(__name__)
-_MAX_HISTORY_MESSAGES = 20
-_MAX_CONVERSATIONS = 50
 
 
 async def async_setup_entry(
@@ -41,16 +45,101 @@ async def async_setup_entry(
     async_add_entities([AgyBridgeConversationEntity(entry)])
 
 
-def _extract_reply_text(payload: dict[str, Any]) -> str:
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    first = choices[0]
-    if not isinstance(first, dict):
-        return ""
-    message = first.get("message")
-    if not isinstance(message, dict):
-        return ""
+def _resolve_llm_hass_api(options: Mapping[str, Any]) -> list[str] | None:
+    # Legacy entries without the option key default to Assist.
+    if CONF_LLM_HASS_API not in options:
+        return list(DEFAULT_LLM_HASS_API)
+    raw = options[CONF_LLM_HASS_API]
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else None
+    if isinstance(raw, (bytes, Mapping)):
+        return None
+    if isinstance(raw, Iterable):
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    result.append(cleaned)
+        return result or None
+    return None
+
+
+def _format_tool(
+    tool: llm.Tool,
+    custom_serializer: Callable[[Any], Any] | None,
+) -> dict[str, Any]:
+    params = voluptuous_openapi.convert(
+        tool.parameters,
+        custom_serializer=custom_serializer,
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description or "",
+            "parameters": params,
+        },
+    }
+
+
+def _chat_log_to_openai_messages(content: Iterable[Any]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    for item in content:
+        role = getattr(item, "role", None)
+        if role in ("system", "user"):
+            text = getattr(item, "content", None)
+            if isinstance(text, str) and text.strip():
+                messages.append({"role": role, "content": text})
+        elif role == "assistant":
+            text = getattr(item, "content", None)
+            tool_calls = getattr(item, "tool_calls", None) or []
+            formatted_calls = [
+                {
+                    "id": tc.id or ulid.ulid_now(),
+                    "type": "function",
+                    "function": {
+                        "name": tc.tool_name,
+                        "arguments": json.dumps(
+                            tc.tool_args, ensure_ascii=False, default=str
+                        ),
+                    },
+                }
+                for tc in tool_calls
+            ]
+            has_text = isinstance(text, str) and bool(text.strip())
+            if has_text or formatted_calls:
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": text if has_text else None,
+                }
+                if formatted_calls:
+                    msg["tool_calls"] = formatted_calls
+                messages.append(msg)
+        elif role == "tool_result":
+            tool_result = getattr(item, "tool_result", None)
+            serialized = (
+                tool_result
+                if isinstance(tool_result, str)
+                else json.dumps(tool_result, ensure_ascii=False, default=str)
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": item.tool_call_id,
+                    "name": item.tool_name,
+                    "content": serialized,
+                }
+            )
+    return messages
+
+
+def _extract_reply_text(message: Mapping[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content.strip()
@@ -64,7 +153,77 @@ def _extract_reply_text(payload: dict[str, Any]) -> str:
     return ""
 
 
-# ponytail: non-streaming request-response conversation entity delegating to OpenAI-compatible bridge; upgrade-trigger: HA ChatLog streaming requirement
+def _parse_completion_message(
+    payload: dict[str, Any],
+) -> tuple[str, list[llm.ToolInput], bool]:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", [], False
+    first = choices[0]
+    if not isinstance(first, dict):
+        return "", [], False
+    message = first.get("message")
+    if not isinstance(message, dict):
+        return "", [], False
+
+    reply_text = _extract_reply_text(message)
+    raw_tool_calls = message.get("tool_calls")
+    had_raw_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
+    if not had_raw_tool_calls:
+        return reply_text, [], False
+
+    valid_tool_inputs: list[llm.ToolInput] = []
+    for entry in raw_tool_calls:
+        if not isinstance(entry, dict):
+            _LOGGER.warning("Skipping non-dict tool call entry: %r", entry)
+            continue
+        func = entry.get("function")
+        if func is not None and not isinstance(func, dict):
+            _LOGGER.warning("Skipping tool call with invalid function field: %r", entry)
+            continue
+        if isinstance(func, dict):
+            raw_name = func.get("name")
+            raw_args = func.get("arguments")
+        else:
+            raw_name = entry.get("name")
+            raw_args = entry.get("arguments")
+
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            _LOGGER.warning("Skipping tool call missing name: %r", entry)
+            continue
+
+        raw_id = entry.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else ulid.ulid_now()
+
+        if raw_args is None:
+            tool_args: dict[str, Any] = {}
+        elif isinstance(raw_args, str):
+            if not raw_args.strip():
+                tool_args = {}
+            else:
+                try:
+                    parsed_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    _LOGGER.warning("Skipping tool call %s with malformed JSON arguments", raw_name)
+                    continue
+                if not isinstance(parsed_args, dict):
+                    _LOGGER.warning("Skipping tool call %s with non-object arguments", raw_name)
+                    continue
+                tool_args = parsed_args
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            _LOGGER.warning("Skipping tool call %s with unsupported arguments type", raw_name)
+            continue
+
+        valid_tool_inputs.append(
+            llm.ToolInput(id=call_id, tool_name=raw_name.strip(), tool_args=tool_args)
+        )
+
+    return reply_text, valid_tool_inputs, True
+
+
+# ponytail: non-streaming ChatLog tool loop bounded by MAX_TOOL_ITERATIONS; upgrade-trigger: streaming deltas requirement
 class AgyBridgeConversationEntity(conversation.ConversationEntity):
     """Home Assistant conversation entity backed by Antigravity Bridge."""
 
@@ -80,78 +239,99 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
             manufacturer="Antigravity Bridge",
             entry_type=DeviceEntryType.SERVICE,
         )
-        self._histories: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
 
     @property
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
 
-    def _build_messages(self, conversation_id: str, user_text: str) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = []
-        system_prompt = str(
-            self._entry.options.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT)
-        ).strip()
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
+    @property
+    def supported_features(self) -> conversation.ConversationEntityFeature:
+        if _resolve_llm_hass_api(self._entry.options):
+            return conversation.ConversationEntityFeature.CONTROL
+        return conversation.ConversationEntityFeature(0)
 
-        history = self._histories.get(conversation_id, [])
-        messages.extend(history)
-        messages.append({"role": "user", "content": user_text})
-        return messages
-
-    def _record_turn(self, conversation_id: str, user_text: str, assistant_text: str) -> None:
-        history = self._histories.pop(conversation_id, [])
-        history.append({"role": "user", "content": user_text})
-        history.append({"role": "assistant", "content": assistant_text})
-        if len(history) > _MAX_HISTORY_MESSAGES:
-            history = history[-_MAX_HISTORY_MESSAGES:]
-        self._histories[conversation_id] = history
-        while len(self._histories) > _MAX_CONVERSATIONS:
-            self._histories.popitem(last=False)
-
-    async def async_process(
-        self, user_input: conversation.ConversationInput
+    async def _async_handle_message(
+        self,
+        user_input: conversation.ConversationInput,
+        chat_log: conversation.ChatLog,
     ) -> conversation.ConversationResult:
-        conversation_id = user_input.conversation_id or ulid.ulid_now()
+        llm_hass_api = _resolve_llm_hass_api(self._entry.options)
+        user_prompt = (
+            str(self._entry.options.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT)).strip()
+            or None
+        )
+        try:
+            await chat_log.async_provide_llm_data(
+                user_input.as_llm_context(DOMAIN),
+                llm_hass_api,
+                user_prompt,
+                user_input.extra_system_prompt,
+            )
+        except conversation.ConverseError as err:
+            return err.as_conversation_result()
+
         model = str(self._entry.options.get(CONF_MODEL, DEFAULT_MODEL))
         client: AgyBridgeClient = self._entry.runtime_data
-        messages = self._build_messages(conversation_id, user_input.text)
+        tools: list[dict[str, Any]] | None = None
+        if chat_log.llm_api and chat_log.llm_api.tools:
+            custom_serializer = getattr(chat_log.llm_api, "custom_serializer", None)
+            tools = [
+                _format_tool(tool, custom_serializer)
+                for tool in chat_log.llm_api.tools
+            ]
 
-        intent_response = intent.IntentResponse(language=user_input.language)
+        for _ in range(MAX_TOOL_ITERATIONS):
+            messages = _chat_log_to_openai_messages(chat_log.content)
+            try:
+                payload = await client.chat_completions(
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                )
+            except AgyAuthError as err:
+                _LOGGER.warning("Antigravity Bridge authentication failed")
+                raise HomeAssistantError(
+                    "Autenticazione con Antigravity Bridge non valida. Controlla la API key nella configurazione."
+                ) from err
+            except AgyRateLimitError as err:
+                _LOGGER.warning("Antigravity Bridge rate limit reached")
+                raise HomeAssistantError(
+                    "Antigravity Bridge ha raggiunto il limite di richieste. Riprova tra qualche secondo."
+                ) from err
+            except AgyUnavailableError as err:
+                _LOGGER.warning("Antigravity Bridge unavailable: %s", err)
+                raise HomeAssistantError(
+                    "Antigravity Bridge non è al momento raggiungibile. Verifica che il servizio sia attivo."
+                ) from err
+            except AgyBridgeError as err:
+                _LOGGER.error("Antigravity Bridge error: %s", err)
+                raise HomeAssistantError(
+                    "Si è verificato un errore durante la comunicazione con Antigravity Bridge."
+                ) from err
 
-        try:
-            payload = await client.chat_completions(model=model, messages=messages)
-        except AgyAuthError:
-            _LOGGER.warning("Antigravity Bridge authentication failed")
-            intent_response.async_set_speech(
-                "Autenticazione con Antigravity Bridge non valida. Controlla la API key nella configurazione."
-            )
-        except AgyRateLimitError:
-            _LOGGER.warning("Antigravity Bridge rate limit reached")
-            intent_response.async_set_speech(
-                "Antigravity Bridge ha raggiunto il limite di richieste. Riprova tra qualche secondo."
-            )
-        except AgyUnavailableError as exc:
-            _LOGGER.warning("Antigravity Bridge unavailable: %s", exc)
-            intent_response.async_set_speech(
-                "Antigravity Bridge non è al momento raggiungibile. Verifica che il servizio sia attivo."
-            )
-        except AgyBridgeError as exc:
-            _LOGGER.error("Antigravity Bridge error: %s", exc)
-            intent_response.async_set_speech(
-                "Si è verificato un errore durante la comunicazione con Antigravity Bridge."
-            )
-        else:
-            reply_text = _extract_reply_text(payload)
-            if reply_text:
-                self._record_turn(conversation_id, user_input.text, reply_text)
-                intent_response.async_set_speech(reply_text)
-            else:
-                intent_response.async_set_speech(
+            reply_text, tool_inputs, had_raw_tool_calls = _parse_completion_message(payload)
+            if had_raw_tool_calls and not tool_inputs:
+                raise HomeAssistantError(
+                    "Antigravity Bridge ha restituito una chiamata tool non valida."
+                )
+            if not reply_text and not tool_inputs:
+                raise HomeAssistantError(
                     "Antigravity Bridge ha restituito una risposta vuota."
                 )
 
-        return conversation.ConversationResult(
-            response=intent_response,
-            conversation_id=conversation_id,
-        )
+            assistant_content = conversation.AssistantContent(
+                agent_id=self.entity_id,
+                content=reply_text or None,
+                tool_calls=tool_inputs or None,
+            )
+            async for _ in chat_log.async_add_assistant_content(assistant_content):
+                pass
+
+            if not chat_log.unresponded_tool_results:
+                break
+        else:
+            raise HomeAssistantError(
+                "Antigravity Bridge ha superato il limite massimo di chiamate ai tool."
+            )
+
+        return conversation.async_get_result_from_chat_log(user_input, chat_log)

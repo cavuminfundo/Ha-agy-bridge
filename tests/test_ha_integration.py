@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import threading
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 
@@ -22,9 +23,14 @@ from custom_components.ha_agy_bridge.client import (
     build_base_url,
 )
 from custom_components.ha_agy_bridge.const import (
+    CONF_LLM_HASS_API,
+    CONF_MODEL,
+    CONF_SYSTEM_PROMPT,
+    DEFAULT_LLM_HASS_API,
     DEFAULT_MODEL,
     DEFAULT_PORT,
     DOMAIN,
+    MAX_TOOL_ITERATIONS,
 )
 
 INTEGRATION_DIR = Path(__file__).resolve().parent.parent / "custom_components" / "ha_agy_bridge"
@@ -36,6 +42,7 @@ class _BridgeState:
         self.requests: list[dict[str, Any]] = []
         self.next_status: int | None = None
         self.next_body: dict[str, Any] | None = None
+        self.response_queue: list[tuple[int, dict[str, Any]]] = []
 
 
 def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
@@ -71,6 +78,11 @@ def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
                 body = state.next_body or {"error": {"message": f"HTTP {status}"}}
                 state.next_status = None
                 state.next_body = None
+                self._send_json(status, body)
+                return
+
+            if state.response_queue:
+                status, body = state.response_queue.pop(0)
                 self._send_json(status, body)
                 return
 
@@ -342,6 +354,61 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
     import sys
     import types
 
+    stubs: dict[str, types.ModuleType] = {}
+
+    try:
+        import voluptuous as _vol  # noqa: F401
+    except ImportError:
+        vol_mod = types.ModuleType("voluptuous")
+
+        class _Marker:
+            def __init__(self, key: str, default: Any = None) -> None:
+                self.schema = key
+                self.default = default
+
+        class _Required(_Marker):
+            pass
+
+        class _Optional(_Marker):
+            pass
+
+        class _Schema:
+            def __init__(self, schema: dict[Any, Any]) -> None:
+                self.schema = schema
+
+        class _All:
+            def __init__(self, *validators: Any) -> None:
+                self.validators = validators
+
+        class _Coerce:
+            def __init__(self, target_type: type) -> None:
+                self.target_type = target_type
+
+        class _Range:
+            def __init__(self, min: int | None = None, max: int | None = None) -> None:
+                self.min = min
+                self.max = max
+
+        vol_mod.Required = _Required
+        vol_mod.Optional = _Optional
+        vol_mod.Schema = _Schema
+        vol_mod.All = _All
+        vol_mod.Coerce = _Coerce
+        vol_mod.Range = _Range
+        stubs["voluptuous"] = vol_mod
+
+    vol_openapi_mod = types.ModuleType("voluptuous_openapi")
+
+    def _convert(schema: Any, custom_serializer: Any = None) -> dict[str, Any]:
+        if callable(custom_serializer):
+            custom_serializer(schema)
+        if isinstance(schema, dict):
+            return dict(schema)
+        return {"type": "object", "properties": {}}
+
+    vol_openapi_mod.convert = _convert
+    stubs["voluptuous_openapi"] = vol_openapi_mod
+
     ha_mod = types.ModuleType("homeassistant")
     ha_const = types.ModuleType("homeassistant.const")
 
@@ -350,6 +417,130 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
         AI_TASK = "ai_task"
 
     ha_const.Platform = _Platform
+    ha_const.MATCH_ALL = "*"
+
+    ha_helpers = types.ModuleType("homeassistant.helpers")
+
+    ha_intent = types.ModuleType("homeassistant.helpers.intent")
+
+    class _IntentResponse:
+        def __init__(self, language: str) -> None:
+            self.language = language
+            self.speech: dict[str, Any] = {}
+
+        def async_set_speech(self, speech: str, *args: Any, **kwargs: Any) -> None:
+            self.speech = {"plain": {"speech": speech, "extra_data": None}}
+
+    ha_intent.IntentResponse = _IntentResponse
+
+    ha_llm = types.ModuleType("homeassistant.helpers.llm")
+
+    class _Tool:
+        def __init__(
+            self,
+            name: str,
+            description: str = "",
+            parameters: Any = None,
+        ) -> None:
+            self.name = name
+            self.description = description
+            self.parameters = parameters if parameters is not None else {}
+
+    class _ToolInput:
+        def __init__(
+            self,
+            tool_name: str,
+            tool_args: dict[str, Any],
+            id: str | None = None,
+        ) -> None:
+            self.id = id
+            self.tool_name = tool_name
+            self.tool_args = tool_args
+
+    class _LLMAPI:
+        def __init__(
+            self,
+            id: str,
+            name: str,
+            tools: list[Any] | None = None,
+            custom_serializer: Any = None,
+        ) -> None:
+            self.id = id
+            self.name = name
+            self.tools = tools or []
+            self.custom_serializer = custom_serializer
+
+    ha_llm._apis = []
+
+    def _async_get_apis(hass: Any) -> list[Any]:
+        hass_apis = getattr(hass, "llm_apis", None)
+        return list(hass_apis if hass_apis is not None else ha_llm._apis)
+
+    ha_llm.Tool = _Tool
+    ha_llm.ToolInput = _ToolInput
+    ha_llm.API = _LLMAPI
+    ha_llm.async_get_apis = _async_get_apis
+
+    ha_selector = types.ModuleType("homeassistant.helpers.selector")
+
+    class _SelectOptionDict(dict):
+        pass
+
+    class _SelectSelectorMode(enum.Enum):
+        DROPDOWN = "dropdown"
+
+    class _SelectSelectorConfig:
+        def __init__(
+            self,
+            options: list[Any],
+            multiple: bool = False,
+            mode: Any = None,
+            custom_value: bool = False,
+        ) -> None:
+            self.options = options
+            self.multiple = multiple
+            self.mode = mode
+            self.custom_value = custom_value
+
+    class _SelectSelector:
+        def __init__(self, config: _SelectSelectorConfig) -> None:
+            self.config = config
+
+        def __call__(self, data: Any) -> Any:
+            return data
+
+    class _TextSelectorConfig:
+        def __init__(self, multiline: bool = False) -> None:
+            self.multiline = multiline
+
+    class _TextSelector:
+        def __init__(self, config: _TextSelectorConfig) -> None:
+            self.config = config
+
+        def __call__(self, data: Any) -> Any:
+            return data
+
+    ha_selector.SelectOptionDict = _SelectOptionDict
+    ha_selector.SelectSelectorMode = _SelectSelectorMode
+    ha_selector.SelectSelectorConfig = _SelectSelectorConfig
+    ha_selector.SelectSelector = _SelectSelector
+    ha_selector.TextSelectorConfig = _TextSelectorConfig
+    ha_selector.TextSelector = _TextSelector
+
+    ha_helpers.intent = ha_intent
+    ha_helpers.llm = ha_llm
+    ha_helpers.selector = ha_selector
+
+    ha_util = types.ModuleType("homeassistant.util")
+    ha_ulid = types.ModuleType("homeassistant.util.ulid")
+    _ulid_counter = {"value": 0}
+
+    def _ulid_now() -> str:
+        _ulid_counter["value"] += 1
+        return f"ulid-{_ulid_counter['value']}"
+
+    ha_ulid.ulid_now = _ulid_now
+    ha_util.ulid = ha_ulid
 
     ha_components = types.ModuleType("homeassistant.components")
     ha_ai_task = types.ModuleType("homeassistant.components.ai_task")
@@ -383,19 +574,255 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
 
     ha_conversation = types.ModuleType("homeassistant.components.conversation")
 
-    class _AssistantContent:
-        def __init__(self, agent_id: str, content: str) -> None:
-            self.agent_id = agent_id
+    class _ConversationEntityFeature(enum.IntFlag):
+        CONTROL = 1
+
+    class _ConversationEntity:
+        entity_id = "conversation.antigravity_bridge"
+
+    class _ConversationInput:
+        def __init__(
+            self,
+            text: str,
+            conversation_id: str = "conv-1",
+            language: str = "it",
+            extra_system_prompt: str | None = None,
+        ) -> None:
+            self.text = text
+            self.conversation_id = conversation_id
+            self.language = language
+            self.extra_system_prompt = extra_system_prompt
+
+        def as_llm_context(self, domain: str) -> dict[str, str]:
+            return {"domain": domain, "language": self.language}
+
+    class _ConversationResult:
+        def __init__(
+            self,
+            response: Any,
+            conversation_id: str | None = None,
+            continue_conversation: bool = False,
+        ) -> None:
+            self.response = response
+            self.conversation_id = conversation_id
+            self.continue_conversation = continue_conversation
+
+    class _ConverseError(Exception):
+        def __init__(self, message: str, conversation_id: str, response: Any) -> None:
+            super().__init__(message)
+            self.conversation_id = conversation_id
+            self.response = response
+
+        def as_conversation_result(self) -> _ConversationResult:
+            return _ConversationResult(
+                response=self.response,
+                conversation_id=self.conversation_id,
+            )
+
+    class _SystemContent:
+        role = "system"
+
+        def __init__(self, content: str) -> None:
             self.content = content
 
+    class _UserContent:
+        role = "user"
+
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _AssistantContent:
+        role = "assistant"
+
+        def __init__(
+            self,
+            agent_id: str,
+            content: str | None = None,
+            tool_calls: list[Any] | None = None,
+        ) -> None:
+            self.agent_id = agent_id
+            self.content = content
+            self.tool_calls = tool_calls
+
+    class _ToolResultContent:
+        role = "tool_result"
+
+        def __init__(
+            self,
+            agent_id: str,
+            tool_call_id: str,
+            tool_name: str,
+            tool_result: Any,
+        ) -> None:
+            self.agent_id = agent_id
+            self.tool_call_id = tool_call_id
+            self.tool_name = tool_name
+            self.tool_result = tool_result
+
+    class _ChatLog:
+        def __init__(
+            self,
+            conversation_id: str = "conv-1",
+            content: list[Any] | None = None,
+            available_llm_api: Any = None,
+            converse_error: _ConverseError | None = None,
+        ) -> None:
+            self.conversation_id = conversation_id
+            self.content = list(content) if content is not None else []
+            self.llm_api: Any = None
+            self.unresponded_tool_results = False
+            self.provide_calls: list[dict[str, Any]] = []
+            self._available_llm_api = available_llm_api
+            self._converse_error = converse_error
+
+        async def async_provide_llm_data(
+            self,
+            llm_context: Any,
+            user_llm_hass_api: list[str] | None,
+            user_llm_prompt: str | None,
+            user_extra_system_prompt: str | None,
+        ) -> None:
+            self.provide_calls.append(
+                {
+                    "llm_context": llm_context,
+                    "llm_hass_api": user_llm_hass_api,
+                    "user_prompt": user_llm_prompt,
+                    "extra_system_prompt": user_extra_system_prompt,
+                }
+            )
+            if self._converse_error is not None:
+                raise self._converse_error
+            system_items: list[Any] = []
+            if user_llm_prompt:
+                system_items.append(_SystemContent(content=user_llm_prompt))
+            if user_extra_system_prompt:
+                system_items.append(_SystemContent(content=user_extra_system_prompt))
+            if system_items:
+                self.content = [*system_items, *self.content]
+            self.llm_api = self._available_llm_api if user_llm_hass_api else None
+
+        async def async_add_assistant_content(self, content: _AssistantContent):
+            self.content.append(content)
+            yield content
+            if content.tool_calls:
+                if self.llm_api is None:
+                    raise RuntimeError("Tool call requested without an active llm_api")
+                self.unresponded_tool_results = True
+                for tc in content.tool_calls:
+                    result = await self.llm_api.async_call_tool(tc)
+                    tool_result_content = _ToolResultContent(
+                        agent_id=content.agent_id,
+                        tool_call_id=tc.id,
+                        tool_name=tc.tool_name,
+                        tool_result=result,
+                    )
+                    self.content.append(tool_result_content)
+                    yield tool_result_content
+            else:
+                self.unresponded_tool_results = False
+
+        def async_add_assistant_content_without_tools(self, item: Any) -> None:
+            self.content.append(item)
+
+    def _async_get_result_from_chat_log(
+        user_input: _ConversationInput,
+        chat_log: _ChatLog,
+    ) -> _ConversationResult:
+        last_assistant = next(
+            (item for item in reversed(chat_log.content) if getattr(item, "role", None) == "assistant"),
+            None,
+        )
+        response = _IntentResponse(language=user_input.language)
+        response.async_set_speech(last_assistant.content if last_assistant and last_assistant.content else "")
+        return _ConversationResult(response=response, conversation_id=chat_log.conversation_id)
+
+    ha_conversation.ConversationEntityFeature = _ConversationEntityFeature
+    ha_conversation.ConversationEntity = _ConversationEntity
+    ha_conversation.ConversationInput = _ConversationInput
+    ha_conversation.ConversationResult = _ConversationResult
+    ha_conversation.ConverseError = _ConverseError
+    ha_conversation.SystemContent = _SystemContent
+    ha_conversation.UserContent = _UserContent
     ha_conversation.AssistantContent = _AssistantContent
-    ha_conversation.ChatLog = object
+    ha_conversation.ToolResultContent = _ToolResultContent
+    ha_conversation.ChatLog = _ChatLog
+    ha_conversation.async_get_result_from_chat_log = _async_get_result_from_chat_log
 
     ha_config_entries = types.ModuleType("homeassistant.config_entries")
+
+    class _ConfigFlow:
+        def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
+            super().__init_subclass__(**kwargs)
+            cls.domain = domain
+
+        def __init__(self) -> None:
+            self.context: dict[str, Any] = {}
+            self._unique_id: str | None = None
+
+        async def async_set_unique_id(self, unique_id: str) -> None:
+            self._unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self) -> None:
+            return
+
+        def async_create_entry(
+            self,
+            *,
+            title: str,
+            data: dict[str, Any],
+            options: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "type": "create_entry",
+                "title": title,
+                "data": data,
+                "options": options,
+            }
+
+        def async_show_form(
+            self,
+            *,
+            step_id: str,
+            data_schema: Any,
+            errors: dict[str, str] | None = None,
+            description_placeholders: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+                "errors": errors or {},
+                "description_placeholders": description_placeholders,
+            }
+
+    class _OptionsFlow:
+        hass: Any = None
+
+        def async_create_entry(self, *, title: str = "", data: dict[str, Any]) -> dict[str, Any]:
+            return {"type": "create_entry", "title": title, "data": data}
+
+        def async_show_form(
+            self,
+            *,
+            step_id: str,
+            data_schema: Any,
+            errors: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+                "errors": errors or {},
+            }
+
     ha_config_entries.ConfigEntry = object
+    ha_config_entries.ConfigFlow = _ConfigFlow
+    ha_config_entries.OptionsFlow = _OptionsFlow
+    ha_config_entries.ConfigFlowResult = dict[str, Any]
 
     ha_core = types.ModuleType("homeassistant.core")
     ha_core.HomeAssistant = object
+    ha_core.callback = lambda fn: fn
 
     ha_exceptions = types.ModuleType("homeassistant.exceptions")
 
@@ -404,7 +831,6 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
 
     ha_exceptions.HomeAssistantError = _HomeAssistantError
 
-    ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_device_registry = types.ModuleType("homeassistant.helpers.device_registry")
 
     class _DeviceEntryType(enum.Enum):
@@ -419,19 +845,28 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
     ha_entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     ha_entity_platform.AddEntitiesCallback = object
 
-    for name, mod in {
-        "homeassistant": ha_mod,
-        "homeassistant.const": ha_const,
-        "homeassistant.components": ha_components,
-        "homeassistant.components.ai_task": ha_ai_task,
-        "homeassistant.components.conversation": ha_conversation,
-        "homeassistant.config_entries": ha_config_entries,
-        "homeassistant.core": ha_core,
-        "homeassistant.exceptions": ha_exceptions,
-        "homeassistant.helpers": ha_helpers,
-        "homeassistant.helpers.device_registry": ha_device_registry,
-        "homeassistant.helpers.entity_platform": ha_entity_platform,
-    }.items():
+    stubs.update(
+        {
+            "homeassistant": ha_mod,
+            "homeassistant.const": ha_const,
+            "homeassistant.components": ha_components,
+            "homeassistant.components.ai_task": ha_ai_task,
+            "homeassistant.components.conversation": ha_conversation,
+            "homeassistant.config_entries": ha_config_entries,
+            "homeassistant.core": ha_core,
+            "homeassistant.exceptions": ha_exceptions,
+            "homeassistant.helpers": ha_helpers,
+            "homeassistant.helpers.device_registry": ha_device_registry,
+            "homeassistant.helpers.entity_platform": ha_entity_platform,
+            "homeassistant.helpers.intent": ha_intent,
+            "homeassistant.helpers.llm": ha_llm,
+            "homeassistant.helpers.selector": ha_selector,
+            "homeassistant.util": ha_util,
+            "homeassistant.util.ulid": ha_ulid,
+        }
+    )
+
+    for name, mod in stubs.items():
         monkeypatch.setitem(sys.modules, name, mod)
 
     return _Platform, _HomeAssistantError
@@ -551,3 +986,574 @@ async def test_ai_task_entity_generate_data_and_errors(
         await client.close()
         monkeypatch.undo()
         importlib.reload(ai_task_mod)
+
+
+def _find_schema_entry(schema: Any, key: str) -> tuple[Any, Any]:
+    for marker, validator in schema.schema.items():
+        if getattr(marker, "schema", None) == key:
+            return marker, validator
+    raise KeyError(key)
+
+
+def _import_with_ha_stubs(monkeypatch: pytest.MonkeyPatch, module_name: str) -> tuple[Any, type[Exception], bool]:
+    import importlib
+    import sys
+
+    _, ha_error_cls = _install_ha_stubs(monkeypatch)
+    had_module = module_name in sys.modules
+    if had_module:
+        module = importlib.reload(sys.modules[module_name])
+    else:
+        module = importlib.import_module(module_name)
+    return module, ha_error_cls, had_module
+
+
+def _cleanup_ha_module(monkeypatch: pytest.MonkeyPatch, module_name: str, had_module: bool) -> None:
+    import importlib
+    import sys
+
+    if not had_module:
+        sys.modules.pop(module_name, None)
+    monkeypatch.undo()
+    if had_module and module_name in sys.modules:
+        importlib.reload(sys.modules[module_name])
+
+
+def test_translations_have_llm_hass_api_keys() -> None:
+    expected_labels = {
+        "strings.json": "Control Home Assistant",
+        "translations/en.json": "Control Home Assistant",
+        "translations/it.json": "Controllo di Home Assistant",
+    }
+    for rel_path, expected_label in expected_labels.items():
+        data = json.loads((INTEGRATION_DIR / rel_path).read_text(encoding="utf-8"))
+        init_step = data["options"]["step"]["init"]
+        assert init_step["data"]["llm_hass_api"] == expected_label
+        description = init_step["data_description"]["llm_hass_api"]
+        assert isinstance(description, str) and description.strip()
+
+
+async def test_config_flow_sets_default_assist_option(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, state = bridge_server
+    parsed = urlparse(base_url)
+    module_name = "custom_components.ha_agy_bridge.config_flow"
+    cf_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        flow = cf_mod.AgyBridgeConfigFlow()
+        result = await flow.async_step_user(
+            {
+                "host": parsed.hostname,
+                "port": parsed.port,
+                "use_ssl": False,
+                "api_key": _EXPECTED_TOKEN,
+            }
+        )
+        assert result["type"] == "create_entry"
+        assert result["options"][CONF_LLM_HASS_API] == list(DEFAULT_LLM_HASS_API)
+        assert state.requests[0]["path"] == "/v1/models"
+    finally:
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_options_flow_lists_llm_apis_merges_missing_and_persists_empty(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, _ = bridge_server
+    parsed = urlparse(base_url)
+    module_name = "custom_components.ha_agy_bridge.config_flow"
+    cf_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        ha_selector = sys.modules["homeassistant.helpers.selector"]
+
+        class _Hass:
+            llm_apis = [
+                ha_llm.API(id="assist", name="Assist"),
+                ha_llm.API(id="custom", name="Custom API"),
+            ]
+
+        class _Entry:
+            data = {
+                "host": parsed.hostname,
+                "port": parsed.port,
+                "use_ssl": False,
+                "api_key": _EXPECTED_TOKEN,
+            }
+            options = {
+                CONF_MODEL: DEFAULT_MODEL,
+                CONF_SYSTEM_PROMPT: "",
+                CONF_LLM_HASS_API: ["assist", "legacy_missing_api"],
+            }
+
+        flow = cf_mod.AgyBridgeOptionsFlow(_Entry())
+        flow.hass = _Hass()
+        form = await flow.async_step_init(None)
+        marker, selector = _find_schema_entry(form["data_schema"], CONF_LLM_HASS_API)
+        default_val = marker.default() if callable(marker.default) else marker.default
+        assert default_val == ["assist", "legacy_missing_api"]
+        assert isinstance(selector, ha_selector.SelectSelector)
+        assert selector.config.multiple is True
+        assert selector.config.mode == ha_selector.SelectSelectorMode.DROPDOWN
+        assert {"value": "assist", "label": "Assist"} in selector.config.options
+        assert {"value": "custom", "label": "Custom API"} in selector.config.options
+        assert {
+            "value": "legacy_missing_api",
+            "label": "legacy_missing_api",
+        } in selector.config.options
+
+        class _LegacyEntry:
+            data = _Entry.data
+            options = {CONF_MODEL: DEFAULT_MODEL}
+
+        legacy_flow = cf_mod.AgyBridgeOptionsFlow(_LegacyEntry())
+        legacy_flow.hass = _Hass()
+        legacy_form = await legacy_flow.async_step_init(None)
+        legacy_marker, _ = _find_schema_entry(legacy_form["data_schema"], CONF_LLM_HASS_API)
+        legacy_default = legacy_marker.default() if callable(legacy_marker.default) else legacy_marker.default
+        assert legacy_default == list(DEFAULT_LLM_HASS_API)
+
+        saved_empty = await flow.async_step_init(
+            {CONF_MODEL: DEFAULT_MODEL, CONF_SYSTEM_PROMPT: "", CONF_LLM_HASS_API: []}
+        )
+        assert saved_empty["type"] == "create_entry"
+        assert saved_empty["data"][CONF_LLM_HASS_API] == []
+
+        saved_omitted = await flow.async_step_init(
+            {CONF_MODEL: DEFAULT_MODEL, CONF_SYSTEM_PROMPT: "Only chat"}
+        )
+        assert saved_omitted["type"] == "create_entry"
+        assert saved_omitted["data"][CONF_LLM_HASS_API] == []
+    finally:
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_tool_calling_end_to_end_loop(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+
+        tool_calls_seen: list[Any] = []
+        serializer_calls: list[Any] = []
+
+        class _FakeAPI:
+            tools = [
+                ha_llm.Tool(
+                    name="HassTurnOn",
+                    description="Turn on an entity",
+                    parameters={
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    },
+                )
+            ]
+
+            @staticmethod
+            def custom_serializer(value: Any) -> Any:
+                serializer_calls.append(value)
+                return value
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                tool_calls_seen.append(tool_input)
+                return {"success": True, "entity": tool_input.tool_args["name"]}
+
+        class _Entry:
+            entry_id = "entry-conv-1"
+            title = "Antigravity Bridge"
+            options = {
+                CONF_MODEL: DEFAULT_MODEL,
+                CONF_SYSTEM_PROMPT: "Sei conciso.",
+                CONF_LLM_HASS_API: ["assist"],
+            }
+            runtime_data = client
+
+        state.response_queue.extend(
+            [
+                (
+                    200,
+                    {
+                        "id": "chatcmpl-tool-1",
+                        "object": "chat.completion",
+                        "model": DEFAULT_MODEL,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "HassTurnOn",
+                                                "arguments": '{"name": "Luce soggiorno"}',
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "id": "chatcmpl-tool-2",
+                        "object": "chat.completion",
+                        "model": DEFAULT_MODEL,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Ho acceso la luce del soggiorno.",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                ),
+            ]
+        )
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        assert entity.supported_features == ha_conv.ConversationEntityFeature.CONTROL
+
+        user_input = ha_conv.ConversationInput(
+            text="Accendi la luce del soggiorno",
+            conversation_id="conv-tool-1",
+            language="it",
+            extra_system_prompt="Rispondi in italiano.",
+        )
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-tool-1",
+            content=[ha_conv.UserContent(content=user_input.text)],
+            available_llm_api=_FakeAPI(),
+        )
+
+        result = await entity._async_handle_message(user_input, chat_log)
+
+        assert chat_log.provide_calls == [
+            {
+                "llm_context": {"domain": DOMAIN, "language": "it"},
+                "llm_hass_api": ["assist"],
+                "user_prompt": "Sei conciso.",
+                "extra_system_prompt": "Rispondi in italiano.",
+            }
+        ]
+        assert len(serializer_calls) == 1
+        assert len(state.requests) == 2
+
+        req1 = state.requests[0]["body"]
+        assert req1["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "HassTurnOn",
+                    "description": "Turn on an entity",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    },
+                },
+            }
+        ]
+
+        assert len(tool_calls_seen) == 1
+        assert tool_calls_seen[0].id == "call-1"
+        assert tool_calls_seen[0].tool_name == "HassTurnOn"
+        assert tool_calls_seen[0].tool_args == {"name": "Luce soggiorno"}
+
+        req2_messages = state.requests[1]["body"]["messages"]
+        assert {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "HassTurnOn",
+                        "arguments": '{"name": "Luce soggiorno"}',
+                    },
+                }
+            ],
+        } in req2_messages
+        assert {
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "name": "HassTurnOn",
+            "content": '{"success": true, "entity": "Luce soggiorno"}',
+        } in req2_messages
+        assert result.response.speech["plain"]["speech"] == "Ho acceso la luce del soggiorno."
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_chat_only_when_llm_api_disabled(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+
+        class _Entry:
+            entry_id = "entry-chat-only"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: []}
+            runtime_data = client
+
+        class _LegacyEntry:
+            entry_id = "entry-legacy"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        legacy_entity = conv_mod.AgyBridgeConversationEntity(_LegacyEntry())
+        assert entity.supported_features == ha_conv.ConversationEntityFeature(0)
+        assert legacy_entity.supported_features == ha_conv.ConversationEntityFeature.CONTROL
+
+        user_input = ha_conv.ConversationInput(text="Ciao", conversation_id="conv-chat-1")
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-chat-1",
+            content=[ha_conv.UserContent(content="Ciao")],
+            available_llm_api=object(),
+        )
+
+        result = await entity._async_handle_message(user_input, chat_log)
+
+        assert chat_log.provide_calls[0]["llm_hass_api"] is None
+        assert "tools" not in state.requests[0]["body"]
+        assert result.response.speech["plain"]["speech"] == "Luce soggiorno accesa."
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_max_tool_iterations_guard(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, ha_error_cls, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        tool_calls_seen: list[Any] = []
+
+        class _LoopAPI:
+            tools = [ha_llm.Tool(name="Ping", description="Ping", parameters={})]
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                tool_calls_seen.append(tool_input)
+                return {"ok": True}
+
+        class _Entry:
+            entry_id = "entry-loop"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        for idx in range(MAX_TOOL_ITERATIONS + 1):
+            state.response_queue.append(
+                (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": f"call-{idx}",
+                                            "type": "function",
+                                            "function": {"name": "Ping", "arguments": "{}"},
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            )
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        user_input = ha_conv.ConversationInput(text="Loop", conversation_id="conv-loop")
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-loop",
+            content=[ha_conv.UserContent(content="Loop")],
+            available_llm_api=_LoopAPI(),
+        )
+
+        with pytest.raises(ha_error_cls, match="limite massimo"):
+            await entity._async_handle_message(user_input, chat_log)
+
+        assert len(state.requests) == MAX_TOOL_ITERATIONS
+        assert len(tool_calls_seen) == MAX_TOOL_ITERATIONS
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_malformed_tool_calls_with_text_raises(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, ha_error_cls, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        tool_calls_seen: list[Any] = []
+
+        class _FakeAPI:
+            tools = [ha_llm.Tool(name="HassTurnOn", description="On", parameters={})]
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                tool_calls_seen.append(tool_input)
+                return {"ok": True}
+
+        class _Entry:
+            entry_id = "entry-bad-tool"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        bad_payloads = [
+            {
+                "role": "assistant",
+                "content": "Fatto, ho acceso tutto.",
+                "tool_calls": [
+                    {
+                        "id": "bad-json",
+                        "type": "function",
+                        "function": {"name": "HassTurnOn", "arguments": "{bad json"},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "Fatto.",
+                "tool_calls": [
+                    {
+                        "id": "non-dict",
+                        "type": "function",
+                        "function": {"name": "HassTurnOn", "arguments": "[1, 2]"},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "Fatto.",
+                "tool_calls": [
+                    {
+                        "id": "missing-name",
+                        "type": "function",
+                        "function": {"arguments": "{}"},
+                    }
+                ],
+            },
+        ]
+
+        for idx, message in enumerate(bad_payloads):
+            state.response_queue.append((200, {"choices": [{"message": message}]}))
+            user_input = ha_conv.ConversationInput(text="Accendi", conversation_id=f"conv-bad-{idx}")
+            chat_log = ha_conv.ChatLog(
+                conversation_id=f"conv-bad-{idx}",
+                content=[ha_conv.UserContent(content="Accendi")],
+                available_llm_api=_FakeAPI(),
+            )
+            with pytest.raises(ha_error_cls, match="chiamata tool non valida"):
+                await entity._async_handle_message(user_input, chat_log)
+            assert [item for item in chat_log.content if item.role == "assistant"] == []
+
+        assert tool_calls_seen == []
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_empty_response_converse_error_and_bridge_errors(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, ha_error_cls, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_intent = sys.modules["homeassistant.helpers.intent"]
+
+        class _Entry:
+            entry_id = "entry-errors"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: []}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+
+        # ConverseError returns directly without calling the bridge.
+        err_resp = ha_intent.IntentResponse(language="it")
+        err_resp.async_set_speech("API LLM non disponibile.")
+        converse_err = ha_conv.ConverseError("missing api", "conv-err", err_resp)
+        err_input = ha_conv.ConversationInput(text="Ciao", conversation_id="conv-err")
+        err_chat_log = ha_conv.ChatLog(
+            conversation_id="conv-err",
+            content=[ha_conv.UserContent(content="Ciao")],
+            converse_error=converse_err,
+        )
+        converse_result = await entity._async_handle_message(err_input, err_chat_log)
+        assert converse_result.conversation_id == "conv-err"
+        assert converse_result.response.speech["plain"]["speech"] == "API LLM non disponibile."
+        assert state.requests == []
+
+        for status, body, pattern in (
+            (200, {"choices": [{"message": {"role": "assistant", "content": ""}}]}, "risposta vuota"),
+            (401, {"error": "unauthorized"}, "Autenticazione"),
+            (429, {"error": "rate limit"}, "limite di richieste"),
+            (503, {"error": "unavailable"}, "non è al momento raggiungibile"),
+            (400, {"error": "bad request"}, "errore durante la comunicazione"),
+        ):
+            state.response_queue.append((status, body))
+            user_input = ha_conv.ConversationInput(text="Ciao", conversation_id=f"conv-{status}")
+            chat_log = ha_conv.ChatLog(
+                conversation_id=f"conv-{status}",
+                content=[ha_conv.UserContent(content="Ciao")],
+            )
+            with pytest.raises(ha_error_cls, match=pattern):
+                await entity._async_handle_message(user_input, chat_log)
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)

@@ -39,7 +39,11 @@
         "description": "Select the default model and optional system prompt.",
         "data": {
           "model": "Model",
-          "system_prompt": "System Prompt"
+          "system_prompt": "System Prompt",
+          "llm_hass_api": "Control Home Assistant"
+        },
+        "data_description": {
+          "llm_hass_api": "Select which Home Assistant LLM APIs (such as Assist) this agent can use to control exposed entities. Leave empty for chat-only mode."
         }
       }
     }

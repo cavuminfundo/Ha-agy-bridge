@@ -188,12 +188,20 @@ class ToolStreamParser:
         name = payload.get("name")
         if not isinstance(name, str) or name not in self._declared_tool_names:
             return None
-        raw_args = payload.get("arguments", {})
-        if isinstance(raw_args, str):
-            try:
-                raw_args = json.loads(raw_args)
-            except json.JSONDecodeError:
-                return None
+        raw_args = payload.get("arguments")
+        if raw_args is None:
+            raw_args = {}
+        elif isinstance(raw_args, str):
+            raw_args = raw_args.strip()
+            if not raw_args:
+                raw_args = {}
+            else:
+                try:
+                    raw_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    return None
+        if not isinstance(raw_args, dict):
+            return None
         try:
             arguments_json = json.dumps(raw_args, ensure_ascii=False)
         except (TypeError, ValueError):

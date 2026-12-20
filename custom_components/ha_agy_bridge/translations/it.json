@@ -39,7 +39,11 @@
         "description": "Scegli il modello predefinito e un eventuale system prompt.",
         "data": {
           "model": "Modello",
-          "system_prompt": "System Prompt"
+          "system_prompt": "System Prompt",
+          "llm_hass_api": "Controllo di Home Assistant"
+        },
+        "data_description": {
+          "llm_hass_api": "Seleziona quali LLM API di Home Assistant (come Assist) questo agente può usare per controllare le entità esposte. Lascia vuoto per la modalità solo chat."
         }
       }
     }

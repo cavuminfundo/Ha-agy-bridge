@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import logging
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers import llm
 from homeassistant.helpers.selector import (
+    SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -18,10 +21,12 @@ from .client import AgyAuthError, AgyBridgeClient, AgyBridgeError, build_base_ur
 from .const import (
     CONF_API_KEY,
     CONF_HOST,
+    CONF_LLM_HASS_API,
     CONF_MODEL,
     CONF_PORT,
     CONF_SYSTEM_PROMPT,
     CONF_USE_SSL,
+    DEFAULT_LLM_HASS_API,
     DEFAULT_MODEL,
     DEFAULT_PORT,
     DEFAULT_SYSTEM_PROMPT,
@@ -33,6 +38,27 @@ if TYPE_CHECKING:
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_llm_hass_api(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw, (bytes, Mapping)):
+        return []
+    if isinstance(raw, Iterable):
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    result.append(cleaned)
+        return result
+    return []
 
 
 def _parse_port(raw_port: Any, fallback_port: int | None) -> int:
@@ -145,6 +171,7 @@ class AgyBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                     options={
                         CONF_MODEL: initial_model,
                         CONF_SYSTEM_PROMPT: DEFAULT_SYSTEM_PROMPT,
+                        CONF_LLM_HASS_API: list(DEFAULT_LLM_HASS_API),
                     },
                 )
 
@@ -185,16 +212,33 @@ class AgyBridgeOptionsFlow(OptionsFlow):
         if user_input is not None:
             model = str(user_input.get(CONF_MODEL, DEFAULT_MODEL)).strip() or DEFAULT_MODEL
             system_prompt = str(user_input.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT))
+            llm_hass_api = _normalize_llm_hass_api(user_input.get(CONF_LLM_HASS_API, []))
             return self.async_create_entry(
                 title="",
                 data={
                     CONF_MODEL: model,
                     CONF_SYSTEM_PROMPT: system_prompt,
+                    CONF_LLM_HASS_API: list(llm_hass_api),
                 },
             )
 
         current_model = str(self._entry.options.get(CONF_MODEL, DEFAULT_MODEL))
         current_prompt = str(self._entry.options.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT))
+        if CONF_LLM_HASS_API in self._entry.options:
+            current_llm_apis = _normalize_llm_hass_api(self._entry.options[CONF_LLM_HASS_API])
+        else:
+            current_llm_apis = list(DEFAULT_LLM_HASS_API)
+
+        api_options = [
+            SelectOptionDict(value=api.id, label=api.name)
+            for api in llm.async_get_apis(self.hass)
+        ]
+        # Keep previously saved API IDs selectable to avoid vol.Invalid if an API is missing.
+        existing_api_ids = {opt["value"] for opt in api_options}
+        for api_id in current_llm_apis:
+            if api_id not in existing_api_ids:
+                api_options.append(SelectOptionDict(value=api_id, label=api_id))
+                existing_api_ids.add(api_id)
 
         models: list[str] = []
         try:
@@ -224,6 +268,13 @@ class AgyBridgeOptionsFlow(OptionsFlow):
                 vol.Required(CONF_MODEL, default=current_model): model_selector,
                 vol.Optional(CONF_SYSTEM_PROMPT, default=current_prompt): TextSelector(
                     TextSelectorConfig(multiline=True)
+                ),
+                vol.Optional(CONF_LLM_HASS_API, default=current_llm_apis): SelectSelector(
+                    SelectSelectorConfig(
+                        options=api_options,
+                        multiple=True,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
                 ),
             }
         )

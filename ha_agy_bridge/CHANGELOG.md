@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- **Native Home Assistant LLM API & Assist control**: Add native LLM API support (Assist and other registered APIs such as MCP) in `conversation.py` via `ChatLog` (`_async_handle_message`, `async_provide_llm_data`, `async_add_assistant_content`), dynamic `ConversationEntityFeature.CONTROL`, and a `tool_calls` execution loop capped at 10 iterations.
+- **Integration options (`llm_hass_api`)**: Add the `Control Home Assistant` / `Controllo di Home Assistant` multi-select option in the integration config/options flow (EN/IT translations) with defensive merging of temporarily offline APIs.
+- **Tool adapter hardening**: Normalize empty, whitespace, or `None` `arguments` to `{}` and reject non-dict argument types in `tool_adapter.py`, preventing false confirmations on malformed `tool_calls`.
+- **Backend version alignment**: Bind `FastAPI(..., version=__version__)` in `api_openai.py` to `ha_agy_bridge.__version__`.
+- **Upgrade note (`0.1.x` -> `0.2.0`)**: Existing config entries missing the `llm_hass_api` key automatically default to `["assist"]` enabled so exposed entities can be controlled right away. This is reversible at any time by clearing the selector in the integration options (chat-only mode).
+- **Italiano (Riepilogo `0.2.0`)**: Supporto nativo alle LLM API di Home Assistant (Assist e altre API registrate, es. MCP) in `conversation.py` tramite `ChatLog` con `ConversationEntityFeature.CONTROL` dinamico e loop `tool_calls` limitato a 10 iterazioni; nuovo selettore multiplo `Controllo di Home Assistant` (`llm_hass_api`) con merge difensivo delle API offline; hardening di `tool_adapter.py` su argomenti vuoti/non-dict e `tool_calls` malformati; allineamento `FastAPI(version=__version__)` in `api_openai.py`. **Nota di upgrade (`0.1.x` -> `0.2.0`)**: le entry esistenti prive della chiave `llm_hass_api` ereditano automaticamente `["assist"]` attivo di default (reversibile in qualsiasi momento svuotando il selettore nelle opzioni dell'integrazione per la modalità solo chat).
+
 ## 0.1.1
 
 - Move HAOS Ingress port from `8099` to `18099` to prevent collisions with other `host_network` add-ons.
