@@ -1557,3 +1557,16 @@ async def test_conversation_empty_response_converse_error_and_bridge_errors(
     finally:
         await client.close()
         _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+def test_manifest_declares_required_dependencies() -> None:
+    manifest_path = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "ha_agy_bridge"
+        / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    requirements = manifest.get("requirements", [])
+    assert any(req.startswith("httpx") for req in requirements)
+    assert any(req.startswith("voluptuous-openapi") for req in requirements)

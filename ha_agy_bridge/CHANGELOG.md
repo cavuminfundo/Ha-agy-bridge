@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- **Custom Integration fix**: Declare `voluptuous-openapi>=0.1.0` in `custom_components/ha_agy_bridge/manifest.json` requirements so Home Assistant installs it automatically when loading `conversation.py` (fixes `ModuleNotFoundError: No module named 'voluptuous_openapi'`).
+- **Italiano (`0.2.1`)**: Dichiarata la dipendenza `voluptuous-openapi>=0.1.0` in `custom_components/ha_agy_bridge/manifest.json` così Home Assistant la installa automaticamente al caricamento dell'integrazione (risolve `ModuleNotFoundError: No module named 'voluptuous_openapi'`).
+
 ## 0.2.0
 
 - **Native Home Assistant LLM API & Assist control**: Add native LLM API support (Assist and other registered APIs such as MCP) in `conversation.py` via `ChatLog` (`_async_handle_message`, `async_provide_llm_data`, `async_add_assistant_content`), dynamic `ConversationEntityFeature.CONTROL`, and a `tool_calls` execution loop capped at 10 iterations.
