@@ -13,3 +13,9 @@
 
 ## Test mirati Fase 1
 `uv run --with pytest --with pytest-asyncio --with pydantic --with httpx pytest tests/test_warm_pool.py tests/test_tool_adapter.py tests/test_updater.py -q --tb=short`
+
+## Versioning, Bump & Changelog
+- Adottare **SemVer** (`MAJOR.MINOR.PATCH`: `PATCH` per bugfix, `MINOR` per nuove funzionalità, `MAJOR` per breaking changes).
+- **Modifiche Add-on / Backend** (`backend/`, `ha_agy_bridge/`): aggiornare in modo sincrono la versione in `ha_agy_bridge/config.yaml`, `pyproject.toml` e `backend/src/ha_agy_bridge/__init__.py`, e aggiungere una voce chiara in `ha_agy_bridge/CHANGELOG.md` (necessario per il tag GHCR e il rilevamento dell'update su HAOS Supervisor).
+- **Modifiche Custom Integration** (`custom_components/ha_agy_bridge/`): aggiornare `version` in `custom_components/ha_agy_bridge/manifest.json`, aggiornare `ha_agy_bridge/CHANGELOG.md` (o le note di rilascio) e creare una GitHub Release/tag `vX.Y.Z` quando si pubblica una release per HACS.
+- **Modifiche solo docs / test / CI**: nessun bump di versione obbligatorio salvo rilascio di una nuova release.
