@@ -4,6 +4,7 @@ set -euo pipefail
 export HOME="/data/home"
 export PATH="/data/home/.local/bin:/opt/venv/bin:${PATH}"
 export AGY_BIN="${AGY_BIN:-/data/home/.local/bin/agy}"
+export INGRESS_PORT="${INGRESS_PORT:-18099}"
 
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p /data/home /data/config /data/slots
