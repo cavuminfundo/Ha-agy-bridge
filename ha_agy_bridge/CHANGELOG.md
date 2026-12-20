@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- **Custom Integration fix**: Sanitize `voluptuous_openapi.UNSUPPORTED` / `_Unsupported` sentinels and non-JSON-serializable objects produced by `voluptuous_openapi.convert(...)` in `conversation.py` before sending `tools` to `/v1/chat/completions` (fixes `TypeError: Object of type _Unsupported is not JSON serializable`).
+- **Italiano (`0.2.2`)**: Sanitizzati i segnaposto `voluptuous_openapi.UNSUPPORTED` / `_Unsupported` e gli oggetti non serializzabili in JSON generati da `voluptuous_openapi.convert(...)` in `conversation.py` prima dell'invio dei `tools` a `/v1/chat/completions` (risolve `TypeError: Object of type _Unsupported is not JSON serializable`).
+
 ## 0.2.1
 
 - **Custom Integration fix**: Declare `voluptuous-openapi>=0.1.0` in `custom_components/ha_agy_bridge/manifest.json` requirements so Home Assistant installs it automatically when loading `conversation.py` (fixes `ModuleNotFoundError: No module named 'voluptuous_openapi'`).

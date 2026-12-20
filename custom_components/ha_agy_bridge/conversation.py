@@ -70,14 +70,36 @@ def _resolve_llm_hass_api(options: Mapping[str, Any]) -> list[str] | None:
     return None
 
 
+def _sanitize_json_schema(value: Any) -> Any:
+    unsupported = getattr(voluptuous_openapi, "UNSUPPORTED", None)
+    if (unsupported is not None and value is unsupported) or type(value).__name__ == "_Unsupported":
+        return {}
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_schema(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_schema(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
 def _format_tool(
     tool: llm.Tool,
     custom_serializer: Callable[[Any], Any] | None,
 ) -> dict[str, Any]:
-    params = voluptuous_openapi.convert(
-        tool.parameters,
-        custom_serializer=custom_serializer,
-    )
+    if not tool.parameters:
+        params: dict[str, Any] = {"type": "object", "properties": {}}
+    else:
+        raw_params = voluptuous_openapi.convert(
+            tool.parameters,
+            custom_serializer=custom_serializer,
+        )
+        sanitized = _sanitize_json_schema(raw_params)
+        params = (
+            sanitized
+            if isinstance(sanitized, dict) and sanitized
+            else {"type": "object", "properties": {}}
+        )
     return {
         "type": "function",
         "function": {

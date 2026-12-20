@@ -1,7 +1,7 @@
 {
   "domain": "ha_agy_bridge",
   "name": "Antigravity Bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "documentation": "https://github.com/cavuminfundo/Ha-agy-bridge",
   "issue_tracker": "https://github.com/cavuminfundo/Ha-agy-bridge/issues",
   "codeowners": ["@cavuminfundo"],

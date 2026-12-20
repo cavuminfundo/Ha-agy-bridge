@@ -1570,3 +1570,67 @@ def test_manifest_declares_required_dependencies() -> None:
     requirements = manifest.get("requirements", [])
     assert any(req.startswith("httpx") for req in requirements)
     assert any(req.startswith("voluptuous-openapi") for req in requirements)
+
+
+async def test_conversation_tool_schema_sanitizes_unsupported_sentinel(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    class _Unsupported:
+        pass
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        sys.modules["voluptuous_openapi"].convert = lambda schema, custom_serializer=None: schema
+
+        state.response_queue.append(
+            (200, {"choices": [{"message": {"role": "assistant", "content": "Tutto ok."}}]})
+        )
+
+        class _FakeAPI:
+            tools = [
+                ha_llm.Tool(
+                    name="RootUnsupported",
+                    description="Root sentinel",
+                    parameters=_Unsupported(),
+                ),
+                ha_llm.Tool(
+                    name="PropUnsupported",
+                    description="Property sentinel",
+                    parameters={"type": "object", "properties": {"x": _Unsupported()}},
+                ),
+            ]
+            custom_serializer = None
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                return {}
+
+        class _Entry:
+            entry_id = "entry-unsupported"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        user_input = ha_conv.ConversationInput(text="Elenca entità", conversation_id="conv-unsup")
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-unsup",
+            content=[ha_conv.UserContent(content="Elenca entità")],
+            available_llm_api=_FakeAPI(),
+        )
+
+        result = await entity._async_handle_message(user_input, chat_log)
+        assert result.response.speech["plain"]["speech"] == "Tutto ok."
+        assert len(state.requests) == 1
+        sent_tools = {t["function"]["name"]: t["function"]["parameters"] for t in state.requests[0]["body"]["tools"]}
+        assert sent_tools["RootUnsupported"] == {"type": "object", "properties": {}}
+        assert sent_tools["PropUnsupported"] == {"type": "object", "properties": {"x": {}}}
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
