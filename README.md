@@ -2,136 +2,140 @@
   <img src="ha_agy_bridge/logo.png" alt="Antigravity Bridge" width="140" />
 </p>
 
-<h1 align="center">HA-Agy-Bridge (Antigravity Bridge per Home Assistant)</h1>
+<h1 align="center">HA-Agy-Bridge (Antigravity Bridge for Home Assistant)</h1>
 
 <p align="center">
-  Bridge locale OpenAI-compatible che collega <strong>Google Antigravity (<code>agy</code> CLI)</strong> a <strong>Home Assistant Assist</strong>, con Warm Pool a bassa latenza, dashboard Ingress integrata, auto-discovery mDNS e gestione automatica degli aggiornamenti CLI.
+  <strong>🇬🇧 English</strong> | <a href="README.it.md">🇮🇹 Italiano</a>
+</p>
+
+<p align="center">
+  A local OpenAI-compatible bridge connecting <strong>Google Antigravity (<code>agy</code> CLI)</strong> to <strong>Home Assistant Assist</strong>, featuring a low-latency Warm Pool, built-in Ingress dashboard, mDNS auto-discovery, and atomic CLI self-updates.
 </p>
 
 ---
 
-## Caratteristiche principali
+## Key Features
 
-- **Home Assistant Add-on + Custom Integration nello stesso repository**: immagine multi-arch (`amd64` / `aarch64`) pronta su GHCR + integrazione compatibile con **HACS**.
-- **Warm Pool a bassa latenza**: mantiene slot `agy` pre-riscaldati e isolati per risposte rapide sui comandi vocali Assist.
-- **Dashboard Web Ingress**: login Google OAuth interattivo (`agy login --no-browser`), visualizzazione stato Warm Pool, scelta modelli, copia API Key e aggiornamenti `agy` direttamente dentro Home Assistant.
-- **Auto-Discovery mDNS (`_ha-agy-bridge._tcp.local.`)**: rilevamento automatico in *Impostazioni → Dispositivi e servizi* (senza trasmettere segreti in rete).
-- **API OpenAI-compatible (`/v1/models`, `/v1/chat/completions`)**: utilizzabile sia da Home Assistant Assist che da qualsiasi altro client compatibile OpenAI (streaming SSE e non-streaming).
+- **Home Assistant Add-on + Custom Integration in one repository**: pre-built multi-arch images (`amd64` / `aarch64`) on GHCR + **HACS**-compatible custom integration.
+- **Low-Latency Warm Pool**: keeps isolated `agy` slots pre-warmed for fast voice responses in Home Assistant Assist.
+- **Ingress Web Dashboard**: interactive Google OAuth login (`agy login --no-browser`), live Warm Pool status, model list, API Key copy, and CLI updater right inside Home Assistant.
+- **mDNS Auto-Discovery (`_ha-agy-bridge._tcp.local.`)**: automatic discovery in *Settings → Devices & services* (no secrets broadcast over the network).
+- **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`)**: works with Home Assistant Assist and any OpenAI-compatible client (both SSE streaming and non-streaming).
 
 ```text
 Home Assistant (Assist / Voice)
   └── Custom Integration (ha_agy_bridge)
-        ├── Auto-Discovery mDNS (_ha-agy-bridge._tcp.local.)
-        └── Client OpenAI-compatible (POST /v1/chat/completions, GET /v1/models)
+        ├── mDNS Auto-Discovery (_ha-agy-bridge._tcp.local.)
+        └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models)
               │
               ▼
-Add-on HA-Agy-Bridge (HAOS o Docker Compose)
+HA-Agy-Bridge Add-on (HAOS or Docker Compose)
   ├── OpenAI API Server (:8000, Bearer token)
-  ├── Dashboard Web Ingress (:18099 su HAOS / :8099 standalone)
-  ├── Warm Pool (slot pre-riscaldati isolati)
-  └── agy CLI + sessione Google OAuth persistente (/data/home)
+  ├── Ingress Web Dashboard (:18099 on HAOS / :8099 standalone)
+  ├── Warm Pool (isolated pre-warmed slots)
+  └── agy CLI + persistent Google OAuth session (/data/home)
 ```
 
 ---
 
-## Guida all'Installazione su Home Assistant OS (Consigliata)
+## Installation Guide on Home Assistant OS (Recommended)
 
-### 1. Installa l'Add-on
+### 1. Install the Add-on
 
-1. In Home Assistant vai su **Impostazioni → App (Componenti aggiuntivi) → Raccolta dei componenti aggiuntivi**.
-2. Apri il menu **(⋮)** in alto a destra → **Repository**.
-3. Aggiungi questo URL:
+1. In Home Assistant, go to **Settings → Add-ons → Add-on Store**.
+2. Click the menu **(⋮)** in the top right → **Repositories**.
+3. Add this repository URL:
    ```text
    https://github.com/cavuminfundo/Ha-agy-bridge
    ```
-4. Cerca **HA-Agy-Bridge**, clicca **Installa** e poi **Avvia**.
-5. *(Consigliato)* Attiva **Avvia all'avvio** e **Mostra nella barra laterale**.
+4. Find **HA-Agy-Bridge**, click **Install**, then click **Start**.
+5. *(Recommended)* Enable **Start on boot** and **Show in sidebar**.
 
-### 2. Accedi con il tuo account Google
+### 2. Sign in with your Google Account
 
-1. Dalla pagina dell'add-on clicca **Apri interfaccia web** (oppure clicca **Antigravity Bridge** nella barra laterale).
-2. Nella sezione **Autenticazione**, clicca **Avvia Login Google**.
-3. Apri il link `https://...` mostrato nella pagina, completa l'accesso con il tuo account Google e incolla il codice di conferma nel campo della dashboard.
-4. Attendi pochi secondi: lo stato passerà ad **Authenticated** e il Warm Pool preparerà gli slot pronti.
-5. **Copia la `API Key`** mostrata nella dashboard (ti servirà al passo 4).
+1. From the add-on page, click **Open Web UI** (or click **Antigravity Bridge** in the sidebar).
+2. In the **Authentication** section, click **Start Google Login**.
+3. Open the `https://...` link shown in the UI, sign in with your Google account, and paste the confirmation code back into the dashboard field.
+4. Wait a few seconds: the status will switch to **Authenticated** and the Warm Pool will pre-warm its slots.
+5. **Copy the `API Key`** shown in the dashboard (you will need it in Step 4).
 
-### 3. Installa la Custom Integration
+### 3. Install the Custom Integration
 
-In Home Assistant l'Add-on e la Custom Integration si installano separatamente, ma usano **lo stesso repository GitHub**:
+In Home Assistant, Add-ons and Custom Integrations are installed separately, using **the same GitHub repository**:
 
-#### Opzione A — Tramite HACS (Consigliata)
-1. Apri **HACS → Menu (⋮) → Repository personalizzati**.
-2. Inserisci `https://github.com/cavuminfundo/Ha-agy-bridge` e seleziona categoria **Integrazione**.
-3. Cerca **Antigravity Bridge**, clicca **Scarica** e **riavvia Home Assistant**.
+#### Option A — Via HACS (Recommended)
+1. Open **HACS → Menu (⋮) → Custom repositories**.
+2. Enter `https://github.com/cavuminfundo/Ha-agy-bridge` and choose category **Integration**.
+3. Search for **Antigravity Bridge**, click **Download**, and **restart Home Assistant**.
 
-#### Opzione B — Manuale
-1. Copia la cartella `custom_components/ha_agy_bridge` in `/config/custom_components/ha_agy_bridge`.
-2. **Riavvia Home Assistant**.
+#### Option B — Manual
+1. Copy `custom_components/ha_agy_bridge` into `/config/custom_components/ha_agy_bridge`.
+2. **Restart Home Assistant**.
 
-### 4. Collega l'Integrazione e abilitala in Assist
+### 4. Pair the Integration and Enable in Assist
 
-1. Vai su **Impostazioni → Dispositivi e servizi**.
-2. Nella sezione **Rilevato** vedrai **Antigravity Bridge** (auto-discovery mDNS): clicca **Aggiungi** (in alternativa clicca *Aggiungi integrazione → Antigravity Bridge* e inserisci host e porta `8000`).
-3. Incolla la **`API Key`** copiata dalla dashboard dell'add-on e conferma.
-4. Vai su **Impostazioni → Assistenti vocali**, apri la tua pipeline Assist e imposta **Antigravity Bridge** come **Agente di conversazione**.
+1. Go to **Settings → Devices & services**.
+2. Under **Discovered**, you should see **Antigravity Bridge** (via mDNS): click **Add** (or click *Add Integration → Antigravity Bridge* and enter host and port `8000`).
+3. Paste the **`API Key`** copied from the add-on dashboard and submit.
+4. Go to **Settings → Voice assistants**, open your Assist pipeline, and select **Antigravity Bridge** as the **Conversation agent**.
 
 ---
 
-## Configurazione
+## Configuration
 
-### Opzioni dell'Add-on
+### Add-on Options
 
-Configurabili da **Impostazioni → App → HA-Agy-Bridge → Configurazione**:
+Configurable under **Settings → Add-ons → HA-Agy-Bridge → Configuration**:
 
-| Opzione | Default | Descrizione |
+| Option | Default | Description |
 | :--- | :--- | :--- |
-| `default_model` | `gemini-helium-low` | Modello predefinito usato dagli slot del Warm Pool. |
-| `warm_pool_size` | `2` | Numero di processi `agy` tenuti pre-riscaldati (0–16). |
-| `max_concurrent_requests` | `4` | Richieste concorrenti massime gestite dal bridge (1–32). |
-| `api_port` | `8000` | Porta dell'API OpenAI-compatible. |
-| `update_policy` | `manual` | Politica di aggiornamento della CLI `agy`: `manual`, `nightly`, `on_start`. |
-| `log_level` | `INFO` | Livello log (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `default_model` | `gemini-helium-low` | Default model pre-warmed by the Warm Pool. |
+| `warm_pool_size` | `2` | Number of pre-warmed `agy` slots kept ready (0–16). |
+| `max_concurrent_requests` | `4` | Maximum concurrent requests served by the bridge (1–32). |
+| `api_port` | `8000` | Port for the OpenAI-compatible API. |
+| `update_policy` | `manual` | `agy` CLI update policy: `manual`, `nightly`, `on_start`. |
+| `log_level` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
-### Scelta del Modello e System Prompt (Integrazione HA)
+### Model Selection & System Prompt (HA Integration)
 
-In **Impostazioni → Dispositivi e servizi → Antigravity Bridge → Configura** puoi:
-- Scegliere il modello tra quelli restituiti dinamicamente da `GET /v1/models` (`gemini-helium-low` consigliato per bassa latenza vocale).
-- Personalizzare il **System Prompt** opzionale inviato alle conversazioni Assist.
+Under **Settings → Devices & services → Antigravity Bridge → Configure**, you can:
+- Select any model dynamically returned by `GET /v1/models` (`gemini-helium-low` is recommended for low-latency voice).
+- Set an optional **System Prompt** for Assist conversations.
 
-### Aggiornamenti CLI `agy` (`update_policy`)
+### `agy` CLI Update Policies (`update_policy`)
 
-| Modalità | Comportamento |
+| Policy | Behavior |
 | :--- | :--- |
-| `manual` *(default)* | Controllo e aggiornamento avviati manualmente dalla dashboard Ingress. |
-| `nightly` | Controllo e aggiornamento automatico programmato nelle ore notturne. |
-| `on_start` | Verifica ed eventuale aggiornamento all'avvio del container prima di aprire il Warm Pool. |
+| `manual` *(default)* | Updates are checked and triggered manually from the Ingress dashboard. |
+| `nightly` | Automatic scheduled check and update overnight. |
+| `on_start` | Checks and updates at container startup before warming the pool. |
 
-Ogni aggiornamento viene eseguito sotto lock esclusivo con drenaggio sicuro del pool, backup atomico del binario precedente e rollback automatico in caso di errore.
+Every update runs under an exclusive lock with safe pool draining, atomic backup of the previous binary, and automatic rollback on failure.
 
 ---
 
-## Uso come Endpoint OpenAI-Compatible
+## Using as a Generic OpenAI-Compatible Endpoint
 
-Qualsiasi client compatibile OpenAI nella tua LAN può usare il bridge:
+Any OpenAI-compatible client on your LAN can query the bridge:
 
 ```bash
-curl http://<IP_HOME_ASSISTANT>:8000/v1/chat/completions \
-  -H "Authorization: Bearer <LA_TUA_API_KEY>" \
+curl http://<HOME_ASSISTANT_IP>:8000/v1/chat/completions \
+  -H "Authorization: Bearer <YOUR_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gemini-helium-low",
-    "messages": [{"role": "user", "content": "Ciao! Rispondi in una frase."}]
+    "messages": [{"role": "user", "content": "Hello! Reply in one sentence."}]
   }'
 ```
 
 ---
 
-## Installazione Alternativa: Docker Compose Standalone
+## Alternative Installation: Standalone Docker Compose
 
-Se preferisci eseguire il bridge su un altro host Linux/Docker fuori da HAOS:
+If you prefer running the bridge on another Linux/Docker host outside HAOS:
 
-1. *(Opzionale)* Crea un file `.env` con permessi `chmod 600` e imposta `API_KEY=...` (se omesso viene generata automaticamente in `./data/config/api_key`).
-2. Avvia il container:
+1. *(Optional)* Create a `.env` file (`chmod 600`) with `API_KEY=...` (if omitted, one is auto-generated in `./data/config/api_key`).
+2. Start the container:
 
 ```yaml
 services:
@@ -151,20 +155,20 @@ services:
       - ./data:/data
 ```
 
-In modalità standalone la dashboard Web è raggiungibile su `http://<HOST>:8099` (autenticazione tramite la stessa `API Key`).
+In standalone mode, the Web Dashboard is served at `http://<HOST>:8099` (sign in using the same `API Key`).
 
 ---
 
-## Risoluzione Problemi
+## Troubleshooting
 
-- **Non vedo la schermata di login Google**: verifica che lo stato dell'add-on sia **Avviato** (pallino verde), poi clicca **Apri interfaccia web**.
-- **Errore `address already in use` nei log**: controlla che nessun altro add-on in `host_network` usi la porta `8000` (puoi cambiarla in `api_port` nella configurazione dell'add-on). La porta Ingress dell'add-on su HAOS è `18099`.
-- **L'integrazione non appare in *Rilevato***: verifica di aver riavviato Home Assistant dopo aver installato la Custom Integration. Puoi sempre aggiungerla manualmente da *Aggiungi integrazione → Antigravity Bridge* inserendo `127.0.0.1` (se sullo stesso HAOS) o l'IP di HAOS e porta `8000`.
-- **Risposte lente alla prima richiesta**: assicurati che `warm_pool_size` sia almeno `1` o `2` e che il modello scelto nell'integrazione coincida con `default_model` dell'add-on.
-- **Cambio account Google o sessione scaduta**: apri la dashboard Ingress, clicca **Logout** e ripeti **Avvia Login Google**.
+- **Cannot see the Google login screen**: make sure the add-on status is **Running** (green), then click **Open Web UI**.
+- **`address already in use` in logs**: check that no other `host_network` add-on uses port `8000` (you can change `api_port` in the add-on configuration). The add-on Ingress port on HAOS is `18099`.
+- **Integration not auto-discovered**: make sure you restarted Home Assistant after installing the Custom Integration. You can always add it manually via *Add Integration → Antigravity Bridge* using `127.0.0.1` (same HAOS host) or your HAOS IP and port `8000`.
+- **Slow first response**: make sure `warm_pool_size` is at least `1` or `2` and the integration's selected model matches `default_model` in the add-on.
+- **Switching Google accounts or expired session**: open the Ingress dashboard, click **Logout**, and run **Start Google Login** again.
 
 ---
 
-## Licenza
+## License
 
-Distribuito sotto licenza [MIT](LICENSE).
+Released under the [MIT](LICENSE) license.
