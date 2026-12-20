@@ -62,6 +62,9 @@ def _is_newer(current: str | None, latest: str | None) -> bool:
 
 def _extract_latest_from_json(payload: Any) -> str | None:
     if isinstance(payload, dict):
+        latest = payload.get("latest")
+        if isinstance(latest, dict) and isinstance(latest.get("cli"), dict):
+            return _extract_latest_from_json(latest["cli"])
         for key in ("latest", "version", "tag_name"):
             val = payload.get(key)
             if isinstance(val, str) and val.strip():

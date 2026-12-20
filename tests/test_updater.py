@@ -10,7 +10,7 @@ from pathlib import Path
 from ha_agy_bridge.agy_server import AgyServerManager
 from ha_agy_bridge.auth import AuthManager, ModelInfo
 from ha_agy_bridge.config import Settings
-from ha_agy_bridge.updater import UpdaterManager
+from ha_agy_bridge.updater import UpdaterManager, _extract_latest_from_json
 from ha_agy_bridge.warm_pool import WarmPool
 
 
@@ -341,3 +341,71 @@ async def test_check_update_resilient_to_network_error(tmp_path: Path) -> None:
     assert status.update_available is False
     assert status.state == "error"
     assert status.error
+
+
+async def test_extract_latest_from_real_releases_json_schema(tmp_path: Path) -> None:
+    import httpx
+
+    payload = {
+        "latest": {
+            "models": {"version": "gemini-helium"},
+            "cli": {"version": "1.5.30"},
+        },
+        "releases": [{"version": "gemini-helium"}],
+    }
+    assert _extract_latest_from_json(payload) == "1.5.30"
+
+    mode_file = tmp_path / "mode"
+    log_file = tmp_path / "agy.log"
+    agy_bin = tmp_path / "agy"
+    _write_fake_agy_binary(agy_bin, "1.6.1", mode_file, log_file)
+    settings = _make_settings(tmp_path, agy_bin)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    real_async_client = httpx.AsyncClient
+
+    class _MockClient(real_async_client):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+
+    updater = UpdaterManager(
+        settings,
+        AgyServerManager(settings),
+        WarmPool(settings),
+        AuthManager(settings),
+    )
+    import ha_agy_bridge.updater as updater_mod
+
+    orig_client = updater_mod.httpx.AsyncClient
+    updater_mod.httpx.AsyncClient = _MockClient  # type: ignore[misc]
+    try:
+        status = await updater.check_update()
+    finally:
+        updater_mod.httpx.AsyncClient = orig_client  # type: ignore[misc]
+
+    assert status.current_version == "1.6.1"
+    assert status.latest_version == "1.5.30"
+    assert status.update_available is False
+    assert status.state == "up_to_date"
+
+
+async def test_auth_get_models_parses_tab_separated_output(tmp_path: Path) -> None:
+    agy_bin = tmp_path / "agy_models"
+    agy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "print('Fetching available models...')\n"
+        "print('gemini-helium-low\\tGemini Helium (Low)')\n"
+        "print('gemini-4-neon-high\\tGemini Neon (High)')\n",
+        encoding="utf-8",
+    )
+    agy_bin.chmod(0o755)
+    settings = _make_settings(tmp_path, agy_bin)
+    auth = AuthManager(settings)
+    models = await auth.get_models(force_refresh=True)
+    assert models == [
+        ModelInfo(id="gemini-helium-low", display_name="Gemini Helium (Low)"),
+        ModelInfo(id="gemini-4-neon-high", display_name="Gemini Neon (High)"),
+    ]

@@ -304,10 +304,10 @@ class WarmPool:
         slot: _Slot | None = None
         try:
             # Never pass --effort because suffixed models (e.g. gemini-helium-low) reject it.
+            # Never pass --server because agy 1.6.1 rejects it in non-interactive --print= mode.
             proc = await asyncio.create_subprocess_exec(
                 str(self._settings.agy_bin),
                 "--print=",
-                "--server",
                 "--input-format",
                 "stream-json",
                 "--output-format",

@@ -184,7 +184,13 @@ async def test_on_demand_spawn_for_different_model_and_no_effort(tmp_path: Path)
         assert status["on_demand_spawns"] == 1
         assert status["ready_slots"] == 2
         for entry in _read_log(log_path):
-            assert "--effort" not in entry["argv"]  # type: ignore[operator]
+            argv = entry["argv"]
+            assert "--effort" not in argv  # type: ignore[operator]
+            assert "--server" not in argv  # type: ignore[operator]
+            assert "--print=" in argv  # type: ignore[operator]
+            assert "--input-format" in argv  # type: ignore[operator]
+            assert "--output-format" in argv  # type: ignore[operator]
+            assert "--model" in argv  # type: ignore[operator]
     finally:
         await pool.pause_and_stop(timeout=2.0)
 

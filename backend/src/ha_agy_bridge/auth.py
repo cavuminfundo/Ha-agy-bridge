@@ -13,7 +13,7 @@ from .config import MODEL_PATTERN, Settings, build_agy_env, clear_dir_contents, 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _URL_RE = re.compile(r"https://[^\s\"'<>]+")
-_MULTI_SPACE_RE = re.compile(r"\s{2,}")
+_MULTI_SPACE_RE = re.compile(r"(?:\t|\s{2,})")
 
 
 class AuthStatus(BaseModel):
