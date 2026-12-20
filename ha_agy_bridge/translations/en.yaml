@@ -1,0 +1,19 @@
+configuration:
+  default_model:
+    name: Default Model
+    description: Default model pre-warmed by the Warm Pool (e.g. gemini-helium-low for low-latency voice).
+  warm_pool_size:
+    name: Warm Pool Size
+    description: Number of pre-warmed agy CLI slots kept ready in memory (0 to 16).
+  max_concurrent_requests:
+    name: Max Concurrent Requests
+    description: Maximum number of concurrent requests served by the bridge (1 to 32).
+  api_port:
+    name: API Port
+    description: TCP port for the OpenAI-compatible API server (default 8000).
+  update_policy:
+    name: CLI Update Policy
+    description: How agy CLI updates are handled (manual from Web UI, nightly automatic check, or on_start).
+  log_level:
+    name: Log Level
+    description: Logging verbosity for the add-on backend (DEBUG, INFO, WARNING, or ERROR).

@@ -1,0 +1,19 @@
+configuration:
+  default_model:
+    name: Modello predefinito
+    description: Modello predefinito pre-riscaldato dal Warm Pool (es. gemini-helium-low per bassa latenza vocale).
+  warm_pool_size:
+    name: Dimensione Warm Pool
+    description: Numero di slot della CLI agy mantenuti pre-riscaldati in memoria (da 0 a 16).
+  max_concurrent_requests:
+    name: Richieste concorrenti massime
+    description: Numero massimo di richieste simultanee gestite dal bridge (da 1 a 32).
+  api_port:
+    name: Porta API
+    description: Porta TCP del server API compatibile OpenAI (default 8000).
+  update_policy:
+    name: Politica aggiornamenti CLI
+    description: Modalità di aggiornamento della CLI agy (manual dalla UI Web, nightly automatico notturno o on_start).
+  log_level:
+    name: Livello di log
+    description: Livello di dettaglio dei log del backend (DEBUG, INFO, WARNING o ERROR).
