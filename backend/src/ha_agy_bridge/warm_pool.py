@@ -413,10 +413,12 @@ class WarmPool:
                     if delta:
                         yield AgyEvent(kind="delta", text=str(delta))
             elif event_type == "result":
-                status = str(payload.get("status") or "")
-                error_msg = payload.get("error")
-                response_text = str(payload.get("response") or "")
-                usage = _coerce_usage(payload.get("usage"))
+                result_obj = payload.get("result")
+                result_data = result_obj if isinstance(result_obj, dict) else payload
+                status = str(result_data.get("status") or "")
+                error_msg = result_data.get("error")
+                response_text = str(result_data.get("response") or "")
+                usage = _coerce_usage(result_data.get("usage"))
                 if error_msg or status.lower() in {"error", "failed"}:
                     message = str(error_msg or status or "agy result error")
                     if _is_rate_limit(message):

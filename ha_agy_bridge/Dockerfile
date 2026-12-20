@@ -4,7 +4,7 @@ FROM ${BUILD_FROM}
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HOME=/data/home \
-    PATH="/data/home/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    PATH="/data/home/.local/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -15,8 +15,8 @@ RUN apt-get update \
         ca-certificates \
         util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 agy \
-    && useradd --uid 1000 --gid 1000 --home-dir /data/home --shell /usr/sbin/nologin --create-home agy
+    && /usr/sbin/groupadd --gid 1000 agy \
+    && /usr/sbin/useradd --uid 1000 --gid 1000 --home-dir /data/home --shell /usr/sbin/nologin --create-home agy
 
 WORKDIR /usr/src/app
 

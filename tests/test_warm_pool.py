@@ -347,3 +347,74 @@ def test_load_settings_generates_api_key_with_0600_and_env_override(tmp_path: Pa
     assert key_path.exists()
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
     assert key_path.read_text(encoding="utf-8").strip() == settings.api_key.get_secret_value()
+
+
+def _write_nested_result_fake_agy(path: Path, payload_obj: dict[str, object]) -> Path:
+    serialized = json.dumps(payload_obj)
+    script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json
+        import sys
+
+        sys.stdout.write(json.dumps({{"event": "init", "conversation_id": "nested"}}) + "\\n")
+        sys.stdout.flush()
+        for raw in sys.stdin:
+            if not raw.strip():
+                continue
+            sys.stdout.write({serialized!r} + "\\n")
+            sys.stdout.flush()
+            break
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+async def test_nested_result_event_extracts_usage_and_response(tmp_path: Path) -> None:
+    agy_bin = _write_nested_result_fake_agy(
+        tmp_path / "agy_nested_ok",
+        {
+            "event": "result",
+            "result": {
+                "status": "COMPLETED",
+                "response": "nested-ok",
+                "usage": {"input_tokens": 11, "output_tokens": 7},
+            },
+        },
+    )
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=0)
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        events = [e async for e in pool.acquire_and_run("gemini-helium-low", "hi")]
+        results = [e for e in events if e.kind == "result"]
+        assert len(results) == 1
+        assert results[0].text == "nested-ok"
+        assert results[0].usage == {"input_tokens": 11, "output_tokens": 7}
+    finally:
+        await pool.pause_and_stop(timeout=2.0)
+
+
+async def test_nested_result_rate_limit_raises_error(tmp_path: Path) -> None:
+    agy_bin = _write_nested_result_fake_agy(
+        tmp_path / "agy_nested_429",
+        {
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "response": "",
+                "error": "429 RESOURCE_EXHAUSTED",
+            },
+        },
+    )
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=0)
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        with pytest.raises(AgyRateLimitError):
+            async for _ in pool.acquire_and_run("gemini-helium-low", "hi"):
+                pass
+    finally:
+        await pool.pause_and_stop(timeout=2.0)
