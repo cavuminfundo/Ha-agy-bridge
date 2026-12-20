@@ -1,0 +1,47 @@
+{
+  "config": {
+    "flow_title": "Antigravity Bridge ({host}:{port})",
+    "step": {
+      "user": {
+        "title": "Connect to Antigravity Bridge",
+        "description": "Enter the connection details and API key of your Antigravity Bridge instance.",
+        "data": {
+          "host": "Host",
+          "port": "API Port",
+          "use_ssl": "Use HTTPS",
+          "api_key": "API Key"
+        }
+      },
+      "zeroconf_confirm": {
+        "title": "Confirm Antigravity Bridge",
+        "description": "Discovered Antigravity Bridge at {host}:{port}. Enter the API key shown in the bridge Ingress UI.",
+        "data": {
+          "host": "Host",
+          "port": "API Port",
+          "use_ssl": "Use HTTPS",
+          "api_key": "API Key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to Antigravity Bridge.",
+      "invalid_auth": "Invalid API key.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Antigravity Bridge instance is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Antigravity Bridge Options",
+        "description": "Select the default model and optional system prompt.",
+        "data": {
+          "model": "Model",
+          "system_prompt": "System Prompt"
+        }
+      }
+    }
+  }
+}

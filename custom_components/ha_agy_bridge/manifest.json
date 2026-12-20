@@ -1,0 +1,9 @@
+{
+  "domain": "ha_agy_bridge",
+  "name": "Antigravity Bridge",
+  "version": "0.1.0",
+  "config_flow": true,
+  "iot_class": "local_polling",
+  "requirements": ["httpx>=0.27.0"],
+  "zeroconf": [{"type": "_ha-agy-bridge._tcp.local."}]
+}

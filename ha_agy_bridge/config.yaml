@@ -1,0 +1,31 @@
+name: HA-Agy-Bridge
+version: "0.1.0"
+slug: ha_agy_bridge
+description: OpenAI-compatible bridge wrapping the Antigravity (agy) CLI with a warm process pool
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+host_network: true
+ingress: true
+ingress_port: 8099
+hassio_api: false
+homeassistant_api: false
+auth_api: false
+apparmor: true
+options:
+  default_model: gemini-helium-low
+  warm_pool_size: 2
+  max_concurrent_requests: 4
+  api_port: 8000
+  update_policy: manual
+  log_level: INFO
+schema:
+  default_model: str
+  warm_pool_size: int(0,16)
+  max_concurrent_requests: int(1,32)
+  api_port: int(1,65535)
+  update_policy: list(manual|nightly|on_start)
+  log_level: list(DEBUG|INFO|WARNING|ERROR)

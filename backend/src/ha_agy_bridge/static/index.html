@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HA-Agy-Bridge</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="login-screen" class="login-screen hidden" role="dialog" aria-labelledby="login-title">
+    <form id="standalone-login-form" class="card login-card">
+      <h1 id="login-title">HA-Agy-Bridge</h1>
+      <p class="muted">Inserisci la API key configurata per accedere al pannello standalone.</p>
+      <label for="standalone-api-key">API Key</label>
+      <input id="standalone-api-key" type="password" autocomplete="current-password" required>
+      <p id="standalone-login-error" class="error-text hidden" role="alert"></p>
+      <button type="submit" class="btn btn-primary">Accedi</button>
+    </form>
+  </div>
+
+  <main id="dashboard" class="container hidden">
+    <header class="topbar">
+      <div>
+        <h1>HA-Agy-Bridge</h1>
+        <p class="muted">Ponte OpenAI-compatibile per Home Assistant e Antigravity CLI</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="server-badge" class="badge">STOPPED</span>
+        <button id="btn-refresh-all" type="button" class="btn">Aggiorna</button>
+        <button id="btn-session-logout" type="button" class="btn hidden">Esci</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Stato Server &amp; Warm Pool</h2>
+        <dl class="metrics">
+          <div><dt>Server</dt><dd id="m-server-state">-</dd></div>
+          <div><dt>Stato Pool</dt><dd id="m-pool-state">-</dd></div>
+          <div><dt>Slot Pronti</dt><dd id="m-ready-slots">0</dd></div>
+          <div><dt>Slot Occupati</dt><dd id="m-busy-slots">0</dd></div>
+          <div><dt>Warm Hits</dt><dd id="m-warm-hits">0</dd></div>
+          <div><dt>On-Demand</dt><dd id="m-on-demand">0</dd></div>
+        </dl>
+      </section>
+
+      <section class="card">
+        <h2>Autenticazione Google</h2>
+        <p>Stato: <span id="auth-badge" class="badge">-</span></p>
+        <p id="auth-detail" class="muted"></p>
+        <div class="btn-row">
+          <button id="btn-login-start" type="button" class="btn btn-primary">Avvia Login</button>
+          <button id="btn-login-cancel" type="button" class="btn hidden">Annulla</button>
+          <button id="btn-auth-logout" type="button" class="btn btn-danger">Logout</button>
+        </div>
+        <div id="oauth-flow" class="oauth-box hidden">
+          <p class="muted">1. Apri il link e autorizza l'account Google:</p>
+          <p><a id="oauth-link" href="#" target="_blank" rel="noopener noreferrer">Apri Google OAuth</a></p>
+          <form id="oauth-code-form" class="inline-form">
+            <label for="oauth-code-input" class="sr-only">Codice di autorizzazione</label>
+            <input id="oauth-code-input" type="text" placeholder="Incolla codice di autorizzazione" autocomplete="off" required>
+            <button type="submit" class="btn btn-primary">Conferma codice</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Pairing Home Assistant</h2>
+        <dl class="metrics compact">
+          <div><dt>Porta API</dt><dd id="pair-api-port">-</dd></div>
+          <div><dt>API Key</dt><dd id="pair-api-key" class="mono">-</dd></div>
+        </dl>
+        <div class="btn-row">
+          <button id="btn-show-key" type="button" class="btn">Mostra API Key</button>
+          <button id="btn-copy-key" type="button" class="btn btn-primary">Copia API Key</button>
+        </div>
+        <p class="muted small">Usa la chiave come Bearer token sull'endpoint OpenAI <code>/v1</code>.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Quota (<code>agy usage</code>)</h2>
+          <button id="btn-refresh-usage" type="button" class="btn">Aggiorna Quota</button>
+        </div>
+        <pre id="usage-output" class="output-box">Premi "Aggiorna Quota" per leggere il consumo.</pre>
+      </section>
+
+      <section class="card span-2">
+        <div class="card-header">
+          <h2>Test Chat &amp; Modelli</h2>
+          <button id="btn-refresh-models" type="button" class="btn">Aggiorna Modelli</button>
+        </div>
+        <form id="test-chat-form" class="stack">
+          <div class="field-row">
+            <label for="model-select">Modello</label>
+            <select id="model-select"></select>
+          </div>
+          <label for="chat-input">Messaggio di prova</label>
+          <textarea id="chat-input" rows="3" placeholder="Scrivi un messaggio breve di test..." required></textarea>
+          <div class="btn-row">
+            <button id="btn-send-chat" type="submit" class="btn btn-primary">Invia Test</button>
+            <span id="chat-latency" class="badge hidden"></span>
+            <span id="chat-warm-badge" class="badge hidden"></span>
+          </div>
+        </form>
+        <pre id="chat-response" class="output-box hidden"></pre>
+      </section>
+
+      <section class="card span-2">
+        <div class="card-header">
+          <h2>Aggiornamenti <code>agy</code></h2>
+          <div class="btn-row">
+            <button id="btn-check-update" type="button" class="btn">Controlla</button>
+            <button id="btn-apply-update" type="button" class="btn btn-primary">Aggiorna ora</button>
+          </div>
+        </div>
+        <dl class="metrics">
+          <div><dt>Versione corrente</dt><dd id="upd-current">-</dd></div>
+          <div><dt>Ultima disponibile</dt><dd id="upd-latest">-</dd></div>
+          <div><dt>Stato</dt><dd><span id="upd-badge" class="badge">unknown</span></dd></div>
+        </dl>
+        <p id="upd-detail" class="muted small"></p>
+      </section>
+    </div>
+  </main>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

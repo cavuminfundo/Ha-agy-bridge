@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict
+
+from .agy_server import AgyServerManager, ServerState
+from .auth import AuthManager
+from .config import Settings, validate_model
+from .tool_adapter import ParsedToolCall, ToolStreamParser, format_messages_to_prompt
+from .warm_pool import (
+    AgyEvent,
+    AgyProcessError,
+    AgyRateLimitError,
+    PoolDrainingError,
+    PoolExhaustedError,
+    PoolState,
+    WarmPool,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    model: str | None = None
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] | None = None
+    stream: bool = False
+
+
+def _extract_declared_tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
+    names: set[str] = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        func = tool.get("function")
+        if isinstance(func, dict) and isinstance(func.get("name"), str) and func["name"]:
+            names.add(func["name"])
+        elif isinstance(tool.get("name"), str) and tool["name"]:
+            names.add(tool["name"])
+    return names
+
+
+def _normalize_usage(raw: dict[str, int]) -> dict[str, int]:
+    prompt_tokens = raw.get("prompt_tokens", raw.get("input_tokens", 0))
+    completion_tokens = raw.get("completion_tokens", raw.get("output_tokens", 0))
+    total_tokens = raw.get("total_tokens", prompt_tokens + completion_tokens)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
+def _sse_chunk(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _build_stream_chunk(
+    completion_id: str,
+    created: int,
+    model: str,
+    delta: dict[str, Any],
+    finish_reason: str | None = None,
+) -> str:
+    return _sse_chunk(
+        {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+    )
+
+
+def _format_tool_call_delta(call: ParsedToolCall) -> dict[str, Any]:
+    return {
+        "tool_calls": [
+            {
+                "index": call.index,
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": call.arguments_json,
+                },
+            }
+        ]
+    }
+
+
+def _raise_pool_http_error(exc: Exception) -> None:
+    if isinstance(exc, (PoolDrainingError, PoolExhaustedError)):
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "2"}) from exc
+    if isinstance(exc, AgyRateLimitError):
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+async def _prime_stream(
+    stream_iter: AsyncIterator[AgyEvent],
+) -> AgyEvent | None:
+    try:
+        return await anext(stream_iter)
+    except StopAsyncIteration:
+        return None
+    except (PoolDrainingError, PoolExhaustedError, AgyRateLimitError, AgyProcessError, TimeoutError) as exc:
+        await stream_iter.aclose()
+        _raise_pool_http_error(exc)
+    return None
+
+
+def create_openai_app(
+    settings: Settings,
+    server_mgr: AgyServerManager,
+    warm_pool: WarmPool,
+    auth_mgr: AuthManager,
+) -> FastAPI:
+    app = FastAPI(title="HA-Agy-Bridge OpenAI API", version="0.1.0")
+    expected_key = settings.api_key.get_secret_value()
+
+    async def require_bearer(authorization: str | None = Header(default=None)) -> None:
+        if not authorization:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token or not hmac.compare_digest(token.strip(), expected_key):
+            raise HTTPException(status_code=401, detail="Invalid bearer token")
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        auth_status = await auth_mgr.get_status()
+        pool_status = warm_pool.status()
+        healthy = (
+            auth_status.authenticated
+            and server_mgr.state == ServerState.RUNNING
+            and pool_status.get("state") == PoolState.RUNNING.value
+        )
+        return {
+            "status": "ok" if healthy else "degraded",
+            "authenticated": auth_status.authenticated,
+            "ready_slots": int(pool_status.get("ready_slots", 0)),
+        }
+
+    @app.get("/v1/models", dependencies=[Depends(require_bearer)])
+    async def list_models() -> dict[str, Any]:
+        models = await auth_mgr.get_models()
+        return {
+            "object": "list",
+            "data": [
+                {"id": m.id, "object": "model", "owned_by": "antigravity"}
+                for m in models
+            ],
+        }
+
+    @app.post("/v1/chat/completions", dependencies=[Depends(require_bearer)])
+    async def chat_completions(req: ChatCompletionRequest) -> Any:
+        raw_model = req.model if req.model is not None else settings.default_model
+        try:
+            model = validate_model(raw_model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        declared_tools = _extract_declared_tool_names(req.tools)
+        prompt = format_messages_to_prompt(req.messages, req.tools)
+        parser = ToolStreamParser(declared_tools)
+        completion_id = f"chatcmpl-{uuid4().hex[:16]}"
+        created = int(time.time())
+
+        # Prime the generator before returning StreamingResponse so acquire errors map to real HTTP status codes.
+        stream_iter = warm_pool.acquire_and_run(model, prompt)
+        first_event = await _prime_stream(stream_iter)
+        if first_event is not None and first_event.kind == "error":
+            await stream_iter.aclose()
+            raise HTTPException(status_code=502, detail=first_event.error or "agy error")
+
+        if req.stream:
+            async def event_stream() -> AsyncIterator[str]:
+                saw_delta = False
+                yield _build_stream_chunk(completion_id, created, model, {"role": "assistant"})
+                try:
+                    current = first_event
+                    while current is not None:
+                        if current.kind == "delta":
+                            saw_delta = True
+                            for safe_text in parser.feed(current.text):
+                                if safe_text:
+                                    yield _build_stream_chunk(completion_id, created, model, {"content": safe_text})
+                        elif current.kind == "result":
+                            if not saw_delta and current.text:
+                                for safe_text in parser.feed(current.text):
+                                    if safe_text:
+                                        yield _build_stream_chunk(completion_id, created, model, {"content": safe_text})
+                        elif current.kind == "error":
+                            yield _sse_chunk({"error": {"message": current.error or "agy error", "type": "server_error"}})
+                            yield "data: [DONE]\n\n"
+                            return
+                        try:
+                            current = await anext(stream_iter)
+                        except StopAsyncIteration:
+                            current = None
+                except AgyRateLimitError as exc:
+                    yield _sse_chunk({"error": {"message": str(exc), "type": "rate_limit_error"}})
+                    yield "data: [DONE]\n\n"
+                    return
+                except (AgyProcessError, TimeoutError) as exc:
+                    yield _sse_chunk({"error": {"message": str(exc), "type": "server_error"}})
+                    yield "data: [DONE]\n\n"
+                    return
+                finally:
+                    await stream_iter.aclose()
+
+                trailing, tool_calls = parser.finalize()
+                for text in trailing:
+                    if text:
+                        yield _build_stream_chunk(completion_id, created, model, {"content": text})
+                for call in tool_calls:
+                    yield _build_stream_chunk(completion_id, created, model, _format_tool_call_delta(call))
+                finish_reason = "tool_calls" if tool_calls else "stop"
+                yield _build_stream_chunk(completion_id, created, model, {}, finish_reason=finish_reason)
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        content_parts: list[str] = []
+        usage: dict[str, int] = {}
+        saw_delta = False
+        try:
+            current = first_event
+            while current is not None:
+                if current.kind == "delta":
+                    saw_delta = True
+                    content_parts.extend(parser.feed(current.text))
+                elif current.kind == "result":
+                    if not saw_delta and current.text:
+                        content_parts.extend(parser.feed(current.text))
+                    usage = current.usage
+                elif current.kind == "error":
+                    raise HTTPException(status_code=502, detail=current.error or "agy error")
+                try:
+                    current = await anext(stream_iter)
+                except StopAsyncIteration:
+                    current = None
+        except (PoolDrainingError, PoolExhaustedError, AgyRateLimitError, AgyProcessError, TimeoutError) as exc:
+            _raise_pool_http_error(exc)
+        finally:
+            await stream_iter.aclose()
+
+        trailing, tool_calls = parser.finalize()
+        content_parts.extend(trailing)
+        full_content = "".join(content_parts)
+
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": full_content if (full_content or not tool_calls) else None,
+        }
+        if tool_calls:
+            message["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments_json},
+                }
+                for call in tool_calls
+            ]
+        finish_reason = "tool_calls" if tool_calls else "stop"
+        return {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": _normalize_usage(usage),
+        }
+
+    return app

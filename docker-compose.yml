@@ -1,0 +1,32 @@
+services:
+  ha-agy-bridge:
+    build:
+      context: .
+      dockerfile: ha_agy_bridge/Dockerfile
+    image: ha-agy-bridge:0.1.0
+    container_name: ha-agy-bridge
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      STANDALONE_MODE: "true"
+      DATA_DIR: /data
+      UPDATE_POLICY: manual
+      LOG_LEVEL: INFO
+    volumes:
+      - ./data:/data
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

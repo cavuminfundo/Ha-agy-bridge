@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import json
+import secrets
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from ha_agy_bridge.agy_server import ServerState
+from ha_agy_bridge.api_openai import create_openai_app
+from ha_agy_bridge.auth import AuthStatus, ModelInfo
+from ha_agy_bridge.config import Settings
+from ha_agy_bridge.warm_pool import (
+    AgyEvent,
+    AgyProcessError,
+    AgyRateLimitError,
+    PoolDrainingError,
+    PoolExhaustedError,
+    PoolState,
+)
+
+
+def _make_settings(tmp_path: Path, token: str) -> Settings:
+    return Settings(
+        data_dir=tmp_path,
+        home_dir=tmp_path / "home",
+        slots_dir=tmp_path / "slots",
+        agy_bin=tmp_path / "agy",
+        default_model="gemini-helium-low",
+        api_key=SecretStr(token),
+    )
+
+
+class FakeServerMgr:
+    def __init__(self, state: ServerState = ServerState.RUNNING) -> None:
+        self.state = state
+
+
+class FakeAuthMgr:
+    def __init__(self, authenticated: bool = True) -> None:
+        self.authenticated = authenticated
+
+    async def get_status(self) -> AuthStatus:
+        return AuthStatus(authenticated=self.authenticated, detail="ok" if self.authenticated else "login required")
+
+    async def get_models(self, force_refresh: bool = False) -> list[ModelInfo]:
+        return [
+            ModelInfo(id="gemini-helium-low", display_name="Gemini Helium Low"),
+            ModelInfo(id="gemini-helium-high", display_name="Gemini Helium High"),
+        ]
+
+
+class FakeWarmPool:
+    def __init__(
+        self,
+        events: list[AgyEvent] | None = None,
+        error: Exception | None = None,
+        ready_slots: int = 2,
+        pool_state: PoolState = PoolState.RUNNING,
+    ) -> None:
+        self._events = events or []
+        self._error = error
+        self._ready_slots = ready_slots
+        self._pool_state = pool_state
+        self.calls: list[tuple[str, str]] = []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self._pool_state.value,
+            "ready_slots": self._ready_slots,
+            "busy_slots": 0,
+            "warm_hits": 0,
+            "on_demand_spawns": 0,
+        }
+
+    async def acquire_and_run(self, model: str, prompt: str, timeout: float | None = None) -> AsyncIterator[AgyEvent]:
+        self.calls.append((model, prompt))
+        if self._error is not None:
+            raise self._error
+        for event in self._events:
+            yield event
+
+
+def _parse_sse(body: str) -> tuple[list[dict[str, Any]], bool]:
+    chunks: list[dict[str, Any]] = []
+    done = False
+    for line in body.splitlines():
+        if not line.startswith("data: "):
+            continue
+        data = line[6:].strip()
+        if data == "[DONE]":
+            done = True
+            continue
+        chunks.append(json.loads(data))
+    return chunks, done
+
+
+def _client_for(app: Any) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+
+
+async def test_health_public_and_no_secrets(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(ServerState.RUNNING),  # type: ignore[arg-type]
+        FakeWarmPool(ready_slots=2),  # type: ignore[arg-type]
+        FakeAuthMgr(authenticated=True),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "authenticated": True, "ready_slots": 2}
+    assert token not in resp.text
+
+
+async def test_health_degraded_when_unauthenticated(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(ServerState.STOPPED),  # type: ignore[arg-type]
+        FakeWarmPool(ready_slots=0, pool_state=PoolState.STOPPED),  # type: ignore[arg-type]
+        FakeAuthMgr(authenticated=False),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "degraded", "authenticated": False, "ready_slots": 0}
+
+
+async def test_bearer_auth_and_models_list(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        FakeWarmPool(),  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        assert (await client.get("/v1/models")).status_code == 401
+        assert (await client.get("/v1/models", headers={"Authorization": "Bearer wrong"})).status_code == 401
+        assert (await client.get("/v1/models", headers={"Authorization": f"Basic {token}"})).status_code == 401
+        ok = await client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
+    assert ok.status_code == 200
+    assert ok.json() == {
+        "object": "list",
+        "data": [
+            {"id": "gemini-helium-low", "object": "model", "owned_by": "antigravity"},
+            {"id": "gemini-helium-high", "object": "model", "owned_by": "antigravity"},
+        ],
+    }
+
+
+async def test_chat_completions_invalid_model_returns_400(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        FakeWarmPool(),  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"model": "--bad-model", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert resp.status_code == 400
+
+
+async def test_chat_completions_non_streaming_and_tool_calls(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    events = [
+        AgyEvent(kind="delta", text="Certo. <tool_"),
+        AgyEvent(kind="delta", text='call>{"name":"turn_on","arguments":{"entity_id":"light.kitchen"}}</tool_call>'),
+        AgyEvent(kind="result", text="", usage={"input_tokens": 11, "output_tokens": 7}),
+    ]
+    pool = FakeWarmPool(events=events)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "Accendi cucina"}],
+                "tools": [{"type": "function", "function": {"name": "turn_on", "parameters": {}}}],
+                "stream": False,
+            },
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["object"] == "chat.completion"
+    choice = data["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Certo. "
+    assert "<tool_call>" not in (choice["message"]["content"] or "")
+    tool_calls = choice["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["type"] == "function"
+    assert tool_calls[0]["function"]["name"] == "turn_on"
+    assert json.loads(tool_calls[0]["function"]["arguments"]) == {"entity_id": "light.kitchen"}
+    assert data["usage"] == {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    assert pool.calls and pool.calls[0][0] == "gemini-helium-low"
+
+
+async def test_chat_completions_streaming_tool_calls_without_json_leakage(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    events = [
+        AgyEvent(kind="delta", text="Ok <tool"),
+        AgyEvent(kind="delta", text='_call>{"name":"set_temp","arguments":{"value":21}}</tool_call> fatto.'),
+        AgyEvent(kind="result", text="", usage={"prompt_tokens": 5, "completion_tokens": 9}),
+    ]
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        FakeWarmPool(events=events),  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "Metti 21 gradi"}],
+                "tools": [{"type": "function", "function": {"name": "set_temp", "parameters": {}}}],
+                "stream": True,
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    chunks, done = _parse_sse(resp.text)
+    assert done is True
+    assert all(c["object"] == "chat.completion.chunk" for c in chunks)
+
+    text_deltas = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+    assert text_deltas == "Ok  fatto."
+    assert "<tool_call>" not in text_deltas
+    assert "set_temp" not in text_deltas
+    assert '{"value":' not in text_deltas
+
+    emitted_calls = [
+        call
+        for c in chunks
+        for call in c["choices"][0]["delta"].get("tool_calls", [])
+    ]
+    assert len(emitted_calls) == 1
+    assert emitted_calls[0]["index"] == 0
+    assert emitted_calls[0]["id"].startswith("call_")
+    assert emitted_calls[0]["type"] == "function"
+    assert emitted_calls[0]["function"]["name"] == "set_temp"
+    assert json.loads(emitted_calls[0]["function"]["arguments"]) == {"value": 21}
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status", "expect_retry_after"),
+    [
+        (PoolDrainingError("draining"), 503, True),
+        (PoolExhaustedError("exhausted"), 503, True),
+        (AgyRateLimitError("429 quota exceeded"), 429, False),
+        (AgyProcessError("boom"), 502, False),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_error_mapping(
+    tmp_path: Path,
+    exc: Exception,
+    expected_status: int,
+    expect_retry_after: bool,
+    stream: bool,
+) -> None:
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        FakeWarmPool(error=exc),  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "ciao"}],
+                "stream": stream,
+            },
+        )
+    assert resp.status_code == expected_status
+    if expect_retry_after:
+        assert resp.headers.get("retry-after") == "2"
