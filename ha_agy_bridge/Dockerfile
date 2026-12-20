@@ -4,7 +4,7 @@ FROM ${BUILD_FROM}
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HOME=/data/home \
-    PATH="/data/home/.local/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"
+    PATH="/data/home/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
