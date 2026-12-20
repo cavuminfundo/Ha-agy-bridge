@@ -2272,3 +2272,42 @@ async def test_ai_task_structure_uses_openapi_and_validates_schema(
         await client.close()
         monkeypatch.undo()
         importlib.reload(ai_task_mod)
+
+
+def test_chat_log_tool_result_prefers_result_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        class _ModernToolResult:
+            role = "tool_result"
+            tool_call_id = "call-1"
+            tool_name = "HassTurnOn"
+            result = {"speech": "ok"}
+
+            @property
+            def tool_result(self) -> Any:
+                raise AssertionError("deprecated tool_result property must not be accessed when result exists")
+
+        class _LegacyToolResult:
+            role = "tool_result"
+            tool_call_id = "call-2"
+            tool_name = "HassTurnOff"
+            tool_result = "done"
+
+        messages = conv_mod._chat_log_to_openai_messages([_ModernToolResult(), _LegacyToolResult()])
+        assert messages == [
+            {
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "name": "HassTurnOn",
+                "content": '{"speech": "ok"}',
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call-2",
+                "name": "HassTurnOff",
+                "content": "done",
+            },
+        ]
+    finally:
+        _cleanup_ha_module(monkeypatch, module_name, had_module)

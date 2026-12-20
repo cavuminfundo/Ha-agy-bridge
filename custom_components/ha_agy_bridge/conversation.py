@@ -136,7 +136,8 @@ def _chat_log_to_openai_messages(content: Iterable[Any]) -> list[dict[str, Any]]
                     msg["tool_calls"] = formatted_calls
                 messages.append(msg)
         elif role == "tool_result":
-            tool_result = getattr(item, "tool_result", None)
+            # Prefer ToolResultContent.result without touching the deprecated tool_result property (HA 2027.11).
+            tool_result = item.result if hasattr(item, "result") else getattr(item, "tool_result", None)
             serialized = (
                 tool_result
                 if isinstance(tool_result, str)

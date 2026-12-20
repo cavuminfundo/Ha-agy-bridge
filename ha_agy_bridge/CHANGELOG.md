@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- **Custom Integration fix**: Prefer `ToolResultContent.result` over deprecated `ToolResultContent.tool_result` in `conversation.py` without accessing the deprecated property (silences HA warning and ensures compatibility with Home Assistant `2027.11.0`).
+- **Italiano (`0.3.1`)**: Utilizzato `ToolResultContent.result` al posto della property deprecata `ToolResultContent.tool_result` in `conversation.py` senza accedervi quando `result` è presente (rimuove il warning nei log e garantisce compatibilità con Home Assistant `2027.11.0`).
+
 ## 0.3.0
 
 - **Real-time SSE streaming (`conversation.py`, `client.py`)**: Add `AgyBridgeClient.chat_completions_stream()` and enable `_attr_supports_streaming = True` on `AgyBridgeConversationEntity` via native `ChatLog.async_add_delta_content_stream` with incremental text deltas, chunked `tool_calls` accumulation, `contextlib.aclosing` teardown, and atomic error handling.
