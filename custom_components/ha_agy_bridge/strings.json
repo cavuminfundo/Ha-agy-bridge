@@ -47,5 +47,23 @@
         }
       }
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connected": {
+        "name": "Connected"
+      },
+      "authenticated": {
+        "name": "Authenticated"
+      }
+    },
+    "sensor": {
+      "ready_slots": {
+        "name": "Ready slots"
+      },
+      "active_model": {
+        "name": "Active model"
+      }
+    }
   }
 }

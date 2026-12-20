@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+import contextlib
 import json
 import logging
 from typing import Any, Literal
@@ -22,6 +23,7 @@ from .client import (
     AgyBridgeError,
     AgyRateLimitError,
     AgyUnavailableError,
+    sanitize_json_schema,
 )
 from .const import (
     CONF_LLM_HASS_API,
@@ -70,17 +72,7 @@ def _resolve_llm_hass_api(options: Mapping[str, Any]) -> list[str] | None:
     return None
 
 
-def _sanitize_json_schema(value: Any) -> Any:
-    unsupported = getattr(voluptuous_openapi, "UNSUPPORTED", None)
-    if (unsupported is not None and value is unsupported) or type(value).__name__ == "_Unsupported":
-        return {}
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json_schema(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_schema(item) for item in value]
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    return str(value)
+_sanitize_json_schema = sanitize_json_schema
 
 
 def _format_tool(
@@ -175,25 +167,7 @@ def _extract_reply_text(message: Mapping[str, Any]) -> str:
     return ""
 
 
-def _parse_completion_message(
-    payload: dict[str, Any],
-) -> tuple[str, list[llm.ToolInput], bool]:
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return "", [], False
-    first = choices[0]
-    if not isinstance(first, dict):
-        return "", [], False
-    message = first.get("message")
-    if not isinstance(message, dict):
-        return "", [], False
-
-    reply_text = _extract_reply_text(message)
-    raw_tool_calls = message.get("tool_calls")
-    had_raw_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
-    if not had_raw_tool_calls:
-        return reply_text, [], False
-
+def _parse_tool_calls(raw_tool_calls: list[Any]) -> list[llm.ToolInput]:
     valid_tool_inputs: list[llm.ToolInput] = []
     for entry in raw_tool_calls:
         if not isinstance(entry, dict):
@@ -242,15 +216,146 @@ def _parse_completion_message(
             llm.ToolInput(id=call_id, tool_name=raw_name.strip(), tool_args=tool_args)
         )
 
-    return reply_text, valid_tool_inputs, True
+    return valid_tool_inputs
 
 
-# ponytail: non-streaming ChatLog tool loop bounded by MAX_TOOL_ITERATIONS; upgrade-trigger: streaming deltas requirement
+def _parse_completion_message(
+    payload: dict[str, Any],
+) -> tuple[str, list[llm.ToolInput], bool]:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", [], False
+    first = choices[0]
+    if not isinstance(first, dict):
+        return "", [], False
+    message = first.get("message")
+    if not isinstance(message, dict):
+        return "", [], False
+
+    reply_text = _extract_reply_text(message)
+    raw_tool_calls = message.get("tool_calls")
+    had_raw_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
+    if not had_raw_tool_calls:
+        return reply_text, [], False
+
+    return reply_text, _parse_tool_calls(raw_tool_calls), True
+
+
+def _accumulate_tool_call_deltas(
+    raw_calls: list[Any],
+    accum: dict[int, dict[str, Any]],
+    invalid_entries: list[Any],
+) -> None:
+    for tc in raw_calls:
+        if not isinstance(tc, dict):
+            invalid_entries.append(tc)
+            continue
+        idx = tc.get("index")
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            idx = 0
+        entry = accum.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+        raw_id = tc.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            entry["id"] = raw_id
+        func = tc.get("function")
+        if func is not None and not isinstance(func, dict):
+            entry["_invalid_func"] = True
+            continue
+        source = func if isinstance(func, dict) else tc
+        name_part = source.get("name")
+        if isinstance(name_part, str):
+            entry["name"] += name_part
+        if "arguments" in source:
+            args_part = source["arguments"]
+            if isinstance(args_part, str):
+                entry["arguments"] = (
+                    entry["arguments"] + args_part
+                    if isinstance(entry["arguments"], str)
+                    else args_part
+                )
+            elif args_part is not None:
+                entry["arguments"] = args_part
+
+
+async def _iter_stream_deltas(
+    stream: AsyncIterator[dict[str, Any]],
+) -> AsyncIterator[conversation.AssistantContentDeltaDict]:
+    emitted_role = False
+    text_parts: list[str] = []
+    tool_call_accum: dict[int, dict[str, Any]] = {}
+    invalid_entries: list[Any] = []
+    had_raw_tool_calls = False
+
+    async for chunk in stream:
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first = choices[0]
+        if not isinstance(first, dict):
+            continue
+        delta = first.get("delta")
+        if not isinstance(delta, dict):
+            continue
+
+        # Delay the assistant role delta until a chunk arrives so early errors leave ChatLog untouched.
+        if not emitted_role:
+            emitted_role = True
+            yield {"role": "assistant"}
+
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            text_parts.append(content)
+            yield {"content": content}
+        elif isinstance(content, list):
+            piece = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+            if piece:
+                text_parts.append(piece)
+                yield {"content": piece}
+
+        raw_calls = delta.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            had_raw_tool_calls = True
+            _accumulate_tool_call_deltas(raw_calls, tool_call_accum, invalid_entries)
+
+    tool_inputs: list[llm.ToolInput] = []
+    if had_raw_tool_calls:
+        assembled: list[Any] = list(invalid_entries)
+        for idx in sorted(tool_call_accum):
+            acc = tool_call_accum[idx]
+            if acc.get("_invalid_func"):
+                assembled.append({"function": "invalid"})
+                continue
+            assembled.append(
+                {
+                    "id": acc["id"] or None,
+                    "type": "function",
+                    "function": {"name": acc["name"], "arguments": acc["arguments"]},
+                }
+            )
+        tool_inputs = _parse_tool_calls(assembled)
+        if not tool_inputs:
+            raise HomeAssistantError(
+                "Antigravity Bridge ha restituito una chiamata tool non valida."
+            )
+        yield {"tool_calls": tool_inputs}
+
+    if not "".join(text_parts).strip() and not tool_inputs:
+        raise HomeAssistantError(
+            "Antigravity Bridge ha restituito una risposta vuota."
+        )
+
+
+# ponytail: streaming ChatLog tool loop bounded by MAX_TOOL_ITERATIONS; upgrade-trigger: token-level tool arg execution
 class AgyBridgeConversationEntity(conversation.ConversationEntity):
     """Home Assistant conversation entity backed by Antigravity Bridge."""
 
     _attr_has_entity_name = True
     _attr_name = None
+    _attr_supports_streaming = True
 
     def __init__(self, entry: ConfigEntry) -> None:
         self._entry = entry
@@ -305,11 +410,18 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
         for _ in range(MAX_TOOL_ITERATIONS):
             messages = _chat_log_to_openai_messages(chat_log.content)
             try:
-                payload = await client.chat_completions(
-                    model=model,
-                    messages=messages,
-                    tools=tools,
-                )
+                async with contextlib.aclosing(
+                    client.chat_completions_stream(
+                        model=model,
+                        messages=messages,
+                        tools=tools,
+                    )
+                ) as stream:
+                    async for _ in chat_log.async_add_delta_content_stream(
+                        self.entity_id,
+                        _iter_stream_deltas(stream),
+                    ):
+                        pass
             except AgyAuthError as err:
                 _LOGGER.warning("Antigravity Bridge authentication failed")
                 raise HomeAssistantError(
@@ -330,24 +442,6 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
                 raise HomeAssistantError(
                     "Si è verificato un errore durante la comunicazione con Antigravity Bridge."
                 ) from err
-
-            reply_text, tool_inputs, had_raw_tool_calls = _parse_completion_message(payload)
-            if had_raw_tool_calls and not tool_inputs:
-                raise HomeAssistantError(
-                    "Antigravity Bridge ha restituito una chiamata tool non valida."
-                )
-            if not reply_text and not tool_inputs:
-                raise HomeAssistantError(
-                    "Antigravity Bridge ha restituito una risposta vuota."
-                )
-
-            assistant_content = conversation.AssistantContent(
-                agent_id=self.entity_id,
-                content=reply_text or None,
-                tool_calls=tool_inputs or None,
-            )
-            async for _ in chat_log.async_add_assistant_content(assistant_content):
-                pass
 
             if not chat_log.unresponded_tool_results:
                 break

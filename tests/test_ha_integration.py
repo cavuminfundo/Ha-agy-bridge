@@ -43,6 +43,58 @@ class _BridgeState:
         self.next_status: int | None = None
         self.next_body: dict[str, Any] | None = None
         self.response_queue: list[tuple[int, dict[str, Any]]] = []
+        self.raw_response_queue: list[tuple[int, str, bytes]] = []
+
+
+def _completion_to_sse_chunks(payload: dict[str, Any]) -> list[bytes]:
+    """Convert a chat.completion payload into OpenAI-compatible SSE chunks."""
+    completion_id = payload.get("id", "chatcmpl-test-sse")
+    model = payload.get("model", DEFAULT_MODEL)
+    choices = payload.get("choices") or []
+    first = choices[0] if choices and isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    chunks: list[dict[str, Any]] = [
+        {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+        }
+    ]
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        chunks.append(
+            {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+            }
+        )
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        for idx, tc in enumerate(tool_calls):
+            delta_tc = {"index": idx, **tc} if isinstance(tc, dict) and "index" not in tc else tc
+            chunks.append(
+                {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"tool_calls": [delta_tc]}, "finish_reason": None}],
+                }
+            )
+    finish_reason = first.get("finish_reason") or ("tool_calls" if tool_calls else "stop")
+    chunks.append(
+        {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        }
+    )
+    events = [f"data: {json.dumps(chunk)}\n\n".encode("utf-8") for chunk in chunks]
+    events.append(b"data: [DONE]\n\n")
+    return events
 
 
 def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
@@ -50,19 +102,37 @@ def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-            raw = json.dumps(payload).encode("utf-8")
+        def _send_bytes(self, status: int, content_type: str, raw: bytes) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            self._send_bytes(status, "application/json", json.dumps(payload).encode("utf-8"))
+
+        def _send_sse(self, events: list[bytes]) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for event in events:
+                self.wfile.write(event)
+                self.wfile.flush()
 
         def _handle(self, method: str) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(length) if length > 0 else b""
             parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
             auth_header = self.headers.get("Authorization")
+            is_stream = (
+                method == "POST"
+                and self.path == "/v1/chat/completions"
+                and isinstance(parsed_body, dict)
+                and parsed_body.get("stream") is True
+            )
 
             state.requests.append(
                 {
@@ -81,9 +151,24 @@ def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
                 self._send_json(status, body)
                 return
 
+            if state.raw_response_queue:
+                status, content_type, raw = state.raw_response_queue.pop(0)
+                self._send_bytes(status, content_type, raw)
+                return
+
             if state.response_queue:
                 status, body = state.response_queue.pop(0)
+                if is_stream and status == 200 and isinstance(body, dict) and "choices" in body:
+                    self._send_sse(_completion_to_sse_chunks(body))
+                    return
                 self._send_json(status, body)
+                return
+
+            if method == "GET" and self.path == "/health":
+                self._send_json(
+                    200,
+                    {"status": "ok", "authenticated": True, "ready_slots": 2},
+                )
                 return
 
             if auth_header != f"Bearer {_EXPECTED_TOKEN}":
@@ -105,6 +190,16 @@ def _start_test_server(state: _BridgeState) -> tuple[ThreadingHTTPServer, str]:
 
             if method == "POST" and self.path == "/v1/chat/completions":
                 model = (parsed_body or {}).get("model", DEFAULT_MODEL)
+                if is_stream:
+                    events = [
+                        f'data: {json.dumps({"id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})}\n\n'.encode("utf-8"),
+                        f'data: {json.dumps({"id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": "Luce soggiorno "}, "finish_reason": None}]})}\n\n'.encode("utf-8"),
+                        f'data: {json.dumps({"id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": "accesa."}, "finish_reason": None}]})}\n\n'.encode("utf-8"),
+                        f'data: {json.dumps({"id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})}\n\n'.encode("utf-8"),
+                        b"data: [DONE]\n\n",
+                    ]
+                    self._send_sse(events)
+                    return
                 self._send_json(
                     200,
                     {
@@ -631,6 +726,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
         def __init__(self, content: str) -> None:
             self.content = content
 
+    class _AssistantContentDeltaDict(dict):
+        pass
+
     class _AssistantContent:
         role = "assistant"
 
@@ -672,6 +770,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
             self.llm_api: Any = None
             self.unresponded_tool_results = False
             self.provide_calls: list[dict[str, Any]] = []
+            self.received_deltas: list[dict[str, Any]] = []
             self._available_llm_api = available_llm_api
             self._converse_error = converse_error
 
@@ -721,6 +820,44 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
             else:
                 self.unresponded_tool_results = False
 
+        async def async_add_delta_content_stream(self, agent_id: str, stream: Any):
+            role: str | None = None
+            content_parts: list[str] = []
+            tool_calls: list[Any] = []
+            async for delta in stream:
+                self.received_deltas.append(dict(delta))
+                if "role" in delta and delta["role"] is not None:
+                    role = delta["role"]
+                if "content" in delta and delta["content"] is not None:
+                    content_parts.append(delta["content"])
+                if "tool_calls" in delta and delta["tool_calls"]:
+                    tool_calls.extend(delta["tool_calls"])
+            if role == "assistant" or content_parts or tool_calls:
+                full_text = "".join(content_parts)
+                assistant_content = _AssistantContent(
+                    agent_id=agent_id,
+                    content=full_text or None,
+                    tool_calls=tool_calls or None,
+                )
+                self.content.append(assistant_content)
+                yield assistant_content
+                if tool_calls:
+                    if self.llm_api is None:
+                        raise RuntimeError("Tool call requested without an active llm_api")
+                    self.unresponded_tool_results = True
+                    for tc in tool_calls:
+                        result = await self.llm_api.async_call_tool(tc)
+                        tool_result_content = _ToolResultContent(
+                            agent_id=agent_id,
+                            tool_call_id=tc.id,
+                            tool_name=tc.tool_name,
+                            tool_result=result,
+                        )
+                        self.content.append(tool_result_content)
+                        yield tool_result_content
+                else:
+                    self.unresponded_tool_results = False
+
         def async_add_assistant_content_without_tools(self, item: Any) -> None:
             self.content.append(item)
 
@@ -743,6 +880,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
     ha_conversation.ConverseError = _ConverseError
     ha_conversation.SystemContent = _SystemContent
     ha_conversation.UserContent = _UserContent
+    ha_conversation.AssistantContentDeltaDict = _AssistantContentDeltaDict
     ha_conversation.AssistantContent = _AssistantContent
     ha_conversation.ToolResultContent = _ToolResultContent
     ha_conversation.ChatLog = _ChatLog
@@ -1634,3 +1772,503 @@ async def test_conversation_tool_schema_sanitizes_unsupported_sentinel(
     finally:
         await client.close()
         _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+def _sse_bytes(*payloads: dict[str, Any] | str) -> bytes:
+    lines: list[str] = []
+    for item in payloads:
+        if isinstance(item, str):
+            lines.append(item)
+        else:
+            lines.append(f"data: {json.dumps(item)}")
+    return ("\n\n".join(lines) + "\n\n").encode("utf-8")
+
+
+async def test_client_health_success_and_error(bridge_server) -> None:
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    try:
+        payload = await client.health()
+        assert payload == {"status": "ok", "authenticated": True, "ready_slots": 2}
+        assert state.requests[0]["method"] == "GET"
+        assert state.requests[0]["path"] == "/health"
+
+        state.next_status = 503
+        with pytest.raises(AgyUnavailableError):
+            await client.health()
+
+        state.raw_response_queue.append((200, "application/json", b'["not-a-dict"]'))
+        with pytest.raises(AgyUnavailableError):
+            await client.health()
+
+        state.raw_response_queue.append((200, "application/json", b"not-json"))
+        with pytest.raises(AgyUnavailableError):
+            await client.health()
+    finally:
+        await client.close()
+
+
+async def test_client_chat_completions_stream_sse_and_errors(bridge_server) -> None:
+    from custom_components.ha_agy_bridge.client import AgyBridgeError
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    try:
+        raw_sse = _sse_bytes(
+            ": keepalive",
+            "event: ping",
+            {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "Ciao "}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "mondo!"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            "data: [DONE]",
+            {"choices": [{"index": 0, "delta": {"content": "ignored"}, "finish_reason": None}]},
+        )
+        state.raw_response_queue.append((200, "text/event-stream", raw_sse))
+
+        chunks = [
+            chunk
+            async for chunk in client.chat_completions_stream(
+                model=DEFAULT_MODEL,
+                messages=[{"role": "user", "content": "Salutami"}],
+            )
+        ]
+        assert state.requests[0]["body"]["stream"] is True
+        assert [c["choices"][0]["delta"] for c in chunks] == [
+            {"role": "assistant"},
+            {"content": "Ciao "},
+            {"content": "mondo!"},
+            {},
+        ]
+
+        # HTTP error statuses must call response.aread() without raising ResponseNotRead.
+        for status, exc_cls in (
+            (401, AgyAuthError),
+            (429, AgyRateLimitError),
+            (503, AgyUnavailableError),
+            (400, AgyBridgeError),
+        ):
+            state.next_status = status
+            state.next_body = {"error": {"message": f"boom-{status}"}}
+            with pytest.raises(exc_cls) as exc_info:
+                async for _ in client.chat_completions_stream(
+                    model=DEFAULT_MODEL,
+                    messages=[{"role": "user", "content": "x"}],
+                ):
+                    pass
+            if status == 400:
+                assert "boom-400" in str(exc_info.value)
+
+        state.raw_response_queue.append(
+            (
+                200,
+                "text/event-stream",
+                _sse_bytes(
+                    {"choices": [{"index": 0, "delta": {"content": "parziale"}}]},
+                    {"error": {"message": "slow down", "type": "rate_limit_error"}},
+                    "data: [DONE]",
+                ),
+            )
+        )
+        with pytest.raises(AgyRateLimitError, match="slow down"):
+            async for _ in client.chat_completions_stream(
+                model=DEFAULT_MODEL,
+                messages=[{"role": "user", "content": "x"}],
+            ):
+                pass
+
+        state.raw_response_queue.append(
+            (
+                200,
+                "text/event-stream",
+                _sse_bytes(
+                    {"error": {"message": "server boom", "type": "server_error"}},
+                    "data: [DONE]",
+                ),
+            )
+        )
+        with pytest.raises(AgyBridgeError, match="server boom"):
+            async for _ in client.chat_completions_stream(
+                model=DEFAULT_MODEL,
+                messages=[{"role": "user", "content": "x"}],
+            ):
+                pass
+
+        for bad_line in ("data: {broken", "data: [1, 2]"):
+            state.raw_response_queue.append((200, "text/event-stream", _sse_bytes(bad_line)))
+            with pytest.raises(AgyUnavailableError):
+                async for _ in client.chat_completions_stream(
+                    model=DEFAULT_MODEL,
+                    messages=[{"role": "user", "content": "x"}],
+                ):
+                    pass
+    finally:
+        await client.close()
+
+
+async def test_conversation_streaming_deltas_and_tool_calling(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, _, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        tool_calls_seen: list[Any] = []
+
+        class _FakeAPI:
+            tools = [
+                ha_llm.Tool(name="HassTurnOn", description="Turn on", parameters={}),
+                ha_llm.Tool(name="Ping", description="Ping", parameters={}),
+            ]
+            custom_serializer = None
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                tool_calls_seen.append(tool_input)
+                return {"ok": True, "tool": tool_input.tool_name}
+
+        class _Entry:
+            entry_id = "entry-stream-1"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        turn1 = _sse_bytes(
+            {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "Controllo "}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "subito."}, "finish_reason": None}]},
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "id": "call-stream-1",
+                                    "type": "function",
+                                    "function": {"name": "Hass", "arguments": '{"na'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "function": {"name": "TurnOn", "arguments": 'me": "Luce"}'},
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call-stream-2",
+                                    "type": "function",
+                                    "function": {"name": "Pi", "arguments": "{"},
+                                },
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 1,
+                                    "function": {"name": "ng", "arguments": "}"},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            },
+            "data: [DONE]",
+        )
+        turn2 = _sse_bytes(
+            {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "Fatto, "}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "acceso!"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            "data: [DONE]",
+        )
+        state.raw_response_queue.extend(
+            [
+                (200, "text/event-stream", turn1),
+                (200, "text/event-stream", turn2),
+            ]
+        )
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+        assert entity._attr_supports_streaming is True
+
+        user_input = ha_conv.ConversationInput(text="Accendi luce", conversation_id="conv-stream")
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-stream",
+            content=[ha_conv.UserContent(content="Accendi luce")],
+            available_llm_api=_FakeAPI(),
+        )
+
+        result = await entity._async_handle_message(user_input, chat_log)
+
+        assert state.requests[0]["body"]["stream"] is True
+        assert state.requests[1]["body"]["stream"] is True
+        assert {"content": "Controllo "} in chat_log.received_deltas
+        assert {"content": "subito."} in chat_log.received_deltas
+        assert {"content": "Fatto, "} in chat_log.received_deltas
+        assert {"content": "acceso!"} in chat_log.received_deltas
+        assert chat_log.received_deltas.count({"role": "assistant"}) == 2
+        assert [(tc.id, tc.tool_name, tc.tool_args) for tc in tool_calls_seen] == [
+            ("call-stream-1", "HassTurnOn", {"name": "Luce"}),
+            ("call-stream-2", "Ping", {}),
+        ]
+        assert result.response.speech["plain"]["speech"] == "Fatto, acceso!"
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_conversation_streaming_malformed_tool_calls_and_empty_raises(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, ha_error_cls, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        tool_calls_seen: list[Any] = []
+
+        class _FakeAPI:
+            tools = [ha_llm.Tool(name="HassTurnOn", description="On", parameters={})]
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                tool_calls_seen.append(tool_input)
+                return {"ok": True}
+
+        class _Entry:
+            entry_id = "entry-stream-bad"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_Entry())
+
+        bad_tool_streams = [
+            _sse_bytes(
+                {"choices": [{"index": 0, "delta": {"content": "Fatto."}}]},
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "bad-1", "function": {"name": "HassTurnOn", "arguments": "{bad"}}
+                                ]
+                            },
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"tool_calls": [{"index": 0, "function": {"arguments": " json"}}]},
+                        }
+                    ]
+                },
+                "data: [DONE]",
+            ),
+            _sse_bytes(
+                {"choices": [{"index": 0, "delta": {"content": "Fatto."}}]},
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"tool_calls": [{"index": 0, "id": "bad-2", "function": {"arguments": "{}"}}]},
+                        }
+                    ]
+                },
+                "data: [DONE]",
+            ),
+        ]
+
+        for idx, raw_sse in enumerate(bad_tool_streams):
+            state.raw_response_queue.append((200, "text/event-stream", raw_sse))
+            chat_log = ha_conv.ChatLog(
+                conversation_id=f"conv-stream-bad-{idx}",
+                content=[ha_conv.UserContent(content="Accendi")],
+                available_llm_api=_FakeAPI(),
+            )
+            with pytest.raises(ha_error_cls, match="chiamata tool non valida"):
+                await entity._async_handle_message(
+                    ha_conv.ConversationInput(text="Accendi", conversation_id=f"conv-stream-bad-{idx}"),
+                    chat_log,
+                )
+            assert [item for item in chat_log.content if item.role == "assistant"] == []
+
+        assert tool_calls_seen == []
+
+        # Whitespace-only stream and completely empty stream must fail without committing content.
+        for idx, raw_sse in enumerate(
+            (
+                _sse_bytes(
+                    {"choices": [{"index": 0, "delta": {"content": "   \n\t "}}]},
+                    "data: [DONE]",
+                ),
+                _sse_bytes("data: [DONE]"),
+            )
+        ):
+            state.raw_response_queue.append((200, "text/event-stream", raw_sse))
+            chat_log = ha_conv.ChatLog(
+                conversation_id=f"conv-stream-empty-{idx}",
+                content=[ha_conv.UserContent(content="Ciao")],
+            )
+            with pytest.raises(ha_error_cls, match="risposta vuota"):
+                await entity._async_handle_message(
+                    ha_conv.ConversationInput(text="Ciao", conversation_id=f"conv-stream-empty-{idx}"),
+                    chat_log,
+                )
+            assert [item for item in chat_log.content if item.role == "assistant"] == []
+            if idx == 1:
+                assert chat_log.received_deltas == []
+
+        # Error before first chunk must not emit role delta.
+        state.next_status = 503
+        err_chat_log = ha_conv.ChatLog(
+            conversation_id="conv-stream-503",
+            content=[ha_conv.UserContent(content="Ciao")],
+        )
+        with pytest.raises(ha_error_cls, match="non è al momento raggiungibile"):
+            await entity._async_handle_message(
+                ha_conv.ConversationInput(text="Ciao", conversation_id="conv-stream-503"),
+                err_chat_log,
+            )
+        assert err_chat_log.received_deltas == []
+    finally:
+        await client.close()
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+async def test_ai_task_structure_uses_openapi_and_validates_schema(
+    bridge_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+    import types
+    import custom_components.ha_agy_bridge.ai_task as ai_task_mod
+
+    class _Unsupported:
+        pass
+
+    class _SchemaInvalid(Exception):
+        pass
+
+    _, ha_error_cls = _install_ha_stubs(monkeypatch)
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+
+    openapi_mod = types.ModuleType("voluptuous_openapi")
+    sentinel = _Unsupported()
+    openapi_calls: list[Any] = []
+
+    def _openapi_convert(schema: Any) -> dict[str, Any]:
+        openapi_calls.append(schema)
+        return {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "count": {"type": "integer"},
+                "ignored": sentinel,
+            },
+        }
+
+    openapi_mod.UNSUPPORTED = sentinel
+    openapi_mod.convert = _openapi_convert
+    monkeypatch.setitem(sys.modules, "voluptuous_openapi", openapi_mod)
+
+    class _Entry:
+        entry_id = "entry-ai-struct"
+        title = "Antigravity Bridge"
+        options = {"model": DEFAULT_MODEL}
+        runtime_data = client
+
+    def _strict_structure(data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or not isinstance(data.get("title"), str):
+            raise _SchemaInvalid("title must be str")
+        if not isinstance(data.get("count"), int) or isinstance(data.get("count"), bool):
+            raise _SchemaInvalid("count must be int")
+        return {"title": data["title"], "count": data["count"]}
+
+    try:
+        reloaded = importlib.reload(ai_task_mod)
+        inst = reloaded.format_structure_instruction(_strict_structure)
+        assert openapi_calls == [_strict_structure]
+        assert "_Unsupported" not in inst
+        assert '"ignored": {}' in inst
+
+        # Fallback works cleanly when voluptuous_openapi cannot be imported.
+        monkeypatch.setitem(sys.modules, "voluptuous_openapi", None)
+        fallback_inst = reloaded.format_structure_instruction({"title": {"type": "string"}})
+        assert "title" in fallback_inst
+        assert "ONLY a valid JSON object" in fallback_inst
+        monkeypatch.setitem(sys.modules, "voluptuous_openapi", openapi_mod)
+
+        # raw_decode extracts first JSON object even with preamble and trailing braces.
+        parsed = reloaded.parse_structured_json(
+            'Risposta:\n{"title": "Sera", "count": 2}\nNota: {extra}',
+            structure=_strict_structure,
+        )
+        assert parsed == {"title": "Sera", "count": 2}
+
+        with pytest.raises(ValueError, match="schema"):
+            reloaded.parse_structured_json(
+                '{"title": "Sera", "count": "due"}',
+                structure=_strict_structure,
+            )
+
+        entity = reloaded.AgyBridgeAITaskEntity(_Entry())
+        ha_ai_task = sys.modules["homeassistant.components.ai_task"]
+
+        state.next_status = 200
+        state.next_body = {
+            "choices": [{"message": {"content": 'Ecco: {"title": "OK", "count": 5} {fine}'}}]
+        }
+        ok_log = _make_fake_chat_log()
+        ok_res = await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="ok", instructions="x", structure=_strict_structure),
+            ok_log,
+        )
+        assert ok_res.data == {"title": "OK", "count": 5}
+        assert len(ok_log.added) == 1
+
+        state.next_status = 200
+        state.next_body = {
+            "choices": [{"message": {"content": '{"title": "OK", "count": "wrong"}'}}]
+        }
+        bad_log = _make_fake_chat_log()
+        with pytest.raises(ha_error_cls, match="invalid JSON"):
+            await entity._async_generate_data(
+                ha_ai_task.GenDataTask(name="bad", instructions="x", structure=_strict_structure),
+                bad_log,
+            )
+        assert bad_log.added == []
+    finally:
+        await client.close()
+        monkeypatch.undo()
+        importlib.reload(ai_task_mod)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **Real-time SSE streaming (`conversation.py`, `client.py`)**: Add `AgyBridgeClient.chat_completions_stream()` and enable `_attr_supports_streaming = True` on `AgyBridgeConversationEntity` via native `ChatLog.async_add_delta_content_stream` with incremental text deltas, chunked `tool_calls` accumulation, `contextlib.aclosing` teardown, and atomic error handling.
+- **Structured AI Task validation (`ai_task.py`)**: Reuse centralized `sanitize_json_schema()` from `client.py` with `voluptuous_openapi.convert(...)` for `structure` instructions, add `JSONDecoder.raw_decode` fallback extraction, and validate parsed JSON against callable `structure` schemas (wrapping validation errors as `HomeAssistantError`).
+- **Diagnostics & Bridge status entities (`coordinator.py`, `binary_sensor.py`, `sensor.py`, `diagnostics.py`)**: Add `AgyBridgeClient.health()` polling every 30s via `AgyBridgeHealthCoordinator`, diagnostic entities (`connected`, `authenticated`, `ready_slots`, `active_model`) under the same service device, EN/IT translations, and native `diagnostics.py` with `api_key` redaction (`async_redact_data`).
+- **Italiano (Riepilogo `0.3.0`)**: Streaming SSE in tempo reale in `client.py` e `conversation.py` (`_attr_supports_streaming = True`, `ChatLog.async_add_delta_content_stream` con teardown `aclosing` e gestione atomica errori); supporto AI Task `structure` con `voluptuous-openapi`, sanitizzazione centralizzata e validazione JSON; nuove entità diagnostiche (`connected`, `authenticated`, `ready_slots`, `active_model`) basate su `/health` con traduzioni EN/IT e `diagnostics.py` nativo con redazione `api_key`.
+
 ## 0.2.2
 
 - **Custom Integration fix**: Sanitize `voluptuous_openapi.UNSUPPORTED` / `_Unsupported` sentinels and non-JSON-serializable objects produced by `voluptuous_openapi.convert(...)` in `conversation.py` before sending `tools` to `/v1/chat/completions` (fixes `TypeError: Object of type _Unsupported is not JSON serializable`).

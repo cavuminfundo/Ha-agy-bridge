@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ha-agy-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "OpenAI-compatible Home Assistant bridge wrapping the agy CLI with a warm process pool."
 license = "MIT"
 requires-python = ">=3.11"

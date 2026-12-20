@@ -11,6 +11,7 @@ from .client import (
     AgyBridgeError,
     AgyRateLimitError,
     AgyUnavailableError,
+    sanitize_json_schema,
 )
 from .const import CONF_MODEL, DEFAULT_MODEL, DOMAIN
 
@@ -61,17 +62,25 @@ def extract_chat_log_messages(
 
 def format_structure_instruction(structure: Any) -> str:
     """Build a system instruction requesting JSON strictly matching a task structure."""
-    schema_repr: str
+    schema_repr: str | None = None
     try:
-        import voluptuous_serialize  # type: ignore[import-untyped]
+        import voluptuous_openapi
 
-        converted = voluptuous_serialize.convert(structure)
-        schema_repr = json.dumps(converted, ensure_ascii=False)
+        converted = voluptuous_openapi.convert(structure)
+        schema_repr = json.dumps(sanitize_json_schema(converted), ensure_ascii=False)
     except Exception:
+        pass
+    if schema_repr is None:
         try:
-            schema_repr = json.dumps(structure, ensure_ascii=False)
+            import voluptuous_serialize  # type: ignore[import-untyped]
+
+            converted = voluptuous_serialize.convert(structure)
+            schema_repr = json.dumps(converted, ensure_ascii=False)
         except Exception:
-            schema_repr = repr(structure)
+            try:
+                schema_repr = json.dumps(structure, ensure_ascii=False)
+            except Exception:
+                schema_repr = repr(structure)
     return (
         "Return ONLY a valid JSON object matching the following schema. "
         "Do not include markdown code fences, explanations, or extra text.\n"
@@ -79,8 +88,8 @@ def format_structure_instruction(structure: Any) -> str:
     )
 
 
-def parse_structured_json(text: str) -> dict[str, Any]:
-    """Parse a JSON object from model output, tolerating optional markdown code fences."""
+def parse_structured_json(text: str, structure: Any = None) -> dict[str, Any]:
+    """Parse and optionally validate a JSON object from model output."""
     cleaned = text.strip()
     match = _FENCE_RE.fullmatch(cleaned)
     if match:
@@ -88,9 +97,22 @@ def parse_structured_json(text: str) -> dict[str, Any]:
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as err:
-        raise ValueError(f"Invalid JSON returned by model: {err}") from err
+        start = cleaned.find("{")
+        if start == -1:
+            raise ValueError(f"Invalid JSON returned by model: {err}") from err
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(cleaned, start)
+        except json.JSONDecodeError as raw_err:
+            raise ValueError(f"Invalid JSON returned by model: {raw_err}") from raw_err
     if not isinstance(parsed, dict):
         raise ValueError("Expected a JSON object from model")
+    if callable(structure):
+        try:
+            parsed = structure(parsed)
+        except Exception as err:
+            raise ValueError(f"JSON does not match task schema: {err}") from err
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected a JSON object after schema validation")
     return parsed
 
 
@@ -188,10 +210,10 @@ if _HAS_HA:
                 data: str | dict[str, Any] = text
             else:
                 try:
-                    data = parse_structured_json(text)
+                    data = parse_structured_json(text, task.structure)
                 except ValueError as err:
                     raise HomeAssistantError(
-                        "Antigravity Bridge returned invalid JSON"
+                        "Antigravity Bridge returned invalid JSON or schema mismatch"
                     ) from err
 
             chat_log.async_add_assistant_content_without_tools(
