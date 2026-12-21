@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    # Reusable standard-ci.yml declares packages: write on publish jobs (validated at compile time); publish_docker: false keeps them disabled.
+    permissions:
+      contents: read
+      packages: write
+    uses: cavuminfundo/ci-toolkit/.github/workflows/standard-ci.yml@v1
+    with:
+      publish_docker: false
