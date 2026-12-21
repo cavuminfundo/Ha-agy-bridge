@@ -8,6 +8,12 @@ configuration:
   max_concurrent_requests:
     name: Richieste concorrenti massime
     description: Numero massimo di richieste simultanee gestite dal bridge (da 1 a 32).
+  request_timeout_s:
+    name: Timeout richiesta (s)
+    description: Timeout predefinito in secondi per richiesta quando il client non lo specifica (da 10 a 300).
+  max_request_timeout_s:
+    name: Timeout massimo richiesta (s)
+    description: Limite superiore in secondi applicato al timeout per richiesta inviato dal client (da 10 a 600).
   api_port:
     name: Porta API
     description: Porta TCP del server API compatibile OpenAI (default 8000).

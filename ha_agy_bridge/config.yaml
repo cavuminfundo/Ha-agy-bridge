@@ -1,5 +1,5 @@
 name: HA-Agy-Bridge
-version: "0.5.0"
+version: "0.6.0"
 slug: ha_agy_bridge
 url: "https://github.com/cavuminfundo/ha-agy-bridge"
 image: "ghcr.io/cavuminfundo/ha-agy-bridge-{arch}"
@@ -23,6 +23,8 @@ options:
   default_model: gemini-helium-low
   warm_pool_size: 2
   max_concurrent_requests: 4
+  request_timeout_s: 60
+  max_request_timeout_s: 300
   api_port: 8000
   update_policy: manual
   log_level: INFO
@@ -30,6 +32,8 @@ schema:
   default_model: str
   warm_pool_size: int(0,16)
   max_concurrent_requests: int(1,32)
+  request_timeout_s: int(10,300)
+  max_request_timeout_s: int(10,600)
   api_port: int(1,65535)
   update_policy: list(manual|nightly|on_start)
   log_level: list(DEBUG|INFO|WARNING|ERROR)

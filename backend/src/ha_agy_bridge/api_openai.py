@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ha_agy_bridge import __version__
 
@@ -44,6 +45,18 @@ class ChatCompletionRequest(BaseModel):
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None = None
     stream: bool = False
+    timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @field_validator("timeout", mode="before")
+    @classmethod
+    def _check_timeout(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("timeout must not be a boolean")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("timeout must be finite")
+        return value
 
 
 def _extract_declared_tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
@@ -311,11 +324,13 @@ def create_openai_app(
         completion_id = f"chatcmpl-{uuid4().hex[:16]}"
         created = int(time.time())
 
-        # Prime the generator before returning StreamingResponse so acquire errors map to real HTTP status codes.
+        run_kwargs: dict[str, Any] = {}
+        if req.timeout is not None:
+            run_kwargs["timeout"] = min(req.timeout, settings.max_request_timeout_s)
         if attachments:
-            stream_iter = warm_pool.acquire_and_run(model, prompt, attachments=attachments)
-        else:
-            stream_iter = warm_pool.acquire_and_run(model, prompt)
+            run_kwargs["attachments"] = attachments
+        # Prime the generator before returning StreamingResponse so acquire errors map to real HTTP status codes.
+        stream_iter = warm_pool.acquire_and_run(model, prompt, **run_kwargs)
         first_event = await _prime_stream(stream_iter)
         if first_event is not None and first_event.kind == "error":
             await stream_iter.aclose()

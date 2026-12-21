@@ -609,3 +609,283 @@ async def test_health_uses_explicit_pool_metrics_when_present(tmp_path: Path) ->
     assert resp.status_code == 200
     assert resp.json()["requests_served"] == 3
     assert resp.json()["warm_hit_rate"] == 66.7
+
+
+class _RecordingTimeoutPool:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": PoolState.RUNNING.value,
+            "ready_slots": 1,
+            "busy_slots": 0,
+            "warm_hits": 0,
+            "on_demand_spawns": 0,
+        }
+
+    async def acquire_and_run(self, model: str, prompt: str, **kwargs: Any) -> AsyncIterator[AgyEvent]:
+        self.calls.append((model, prompt, kwargs))
+        yield AgyEvent(kind="delta", text="ok")
+        yield AgyEvent(kind="result", text="ok", usage={"prompt_tokens": 1, "completion_tokens": 1})
+
+
+class _NoTimeoutArgFakePool:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": PoolState.RUNNING.value,
+            "ready_slots": 1,
+            "busy_slots": 0,
+            "warm_hits": 0,
+            "on_demand_spawns": 0,
+        }
+
+    async def acquire_and_run(self, model: str, prompt: str) -> AsyncIterator[AgyEvent]:
+        self.calls.append((model, prompt))
+        yield AgyEvent(kind="delta", text="legacy")
+        yield AgyEvent(kind="result", text="legacy", usage={"prompt_tokens": 1, "completion_tokens": 1})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("requested_timeout", "max_timeout", "expected_timeout"),
+    [
+        (120, 300.0, 120.0),
+        (999, 180.0, 180.0),
+    ],
+)
+async def test_chat_completions_propagates_and_clamps_timeout(
+    tmp_path: Path,
+    stream: bool,
+    requested_timeout: float,
+    max_timeout: float,
+    expected_timeout: float,
+) -> None:
+    token = secrets.token_urlsafe(24)
+    settings = Settings(
+        data_dir=tmp_path,
+        home_dir=tmp_path / "home",
+        slots_dir=tmp_path / "slots",
+        agy_bin=tmp_path / "agy",
+        default_model="gemini-helium-low",
+        max_request_timeout_s=max_timeout,
+        api_key=SecretStr(token),
+    )
+    pool = _RecordingTimeoutPool()
+    app = create_openai_app(
+        settings,
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "ciao"}],
+                "stream": stream,
+                "timeout": requested_timeout,
+            },
+        )
+    assert resp.status_code == 200
+    assert len(pool.calls) == 1
+    assert pool.calls[0][2] == {"timeout": expected_timeout}
+
+
+@pytest.mark.parametrize("payload_extra", [{}, {"timeout": None}])
+async def test_chat_completions_omits_timeout_kwarg_when_none(
+    tmp_path: Path,
+    payload_extra: dict[str, Any],
+) -> None:
+    token = secrets.token_urlsafe(24)
+    pool = _NoTimeoutArgFakePool()
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "ciao"}],
+                **payload_extra,
+            },
+        )
+    assert resp.status_code == 200
+    assert len(pool.calls) == 1
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -5, True, False, "NaN", "inf", "-inf"])
+async def test_chat_completions_rejects_invalid_timeout_422(tmp_path: Path, bad_timeout: Any) -> None:
+    token = secrets.token_urlsafe(24)
+    pool = _RecordingTimeoutPool()
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": "ciao"}],
+                "timeout": bad_timeout,
+            },
+        )
+    assert resp.status_code == 422
+    assert pool.calls == []
+
+
+def _write_slow_fake_agy(path: Path, pid_path: Path) -> Path:
+    import sys
+    import textwrap
+
+    script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json
+        import os
+        import sys
+        import time
+
+        with open({str(pid_path)!r}, "a", encoding="utf-8") as fh:
+            fh.write(f"{{os.getpid()}}\\n")
+
+        sys.stdout.write(json.dumps({{"event": "init", "conversation_id": "fake"}}) + "\\n")
+        sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            content = msg.get("message", {{}}).get("content", "")
+            if "STREAM_DELAY" in content:
+                sys.stdout.write(json.dumps({{
+                    "event": "step_update",
+                    "step_update": {{"step_type": "agent_response", "text_delta": "parziale "}},
+                }}) + "\\n")
+                sys.stdout.flush()
+                time.sleep(5)
+                break
+            if "SLOW_TURN" in content:
+                time.sleep(5)
+                break
+            sys.stdout.write(json.dumps({{
+                "event": "step_update",
+                "step_update": {{"step_type": "agent_response", "text_delta": "veloce"}},
+            }}) + "\\n")
+            sys.stdout.write(json.dumps({{
+                "event": "result",
+                "status": "completed",
+                "response": "veloce",
+                "usage": {{"prompt_tokens": 1, "completion_tokens": 1}},
+            }}) + "\\n")
+            sys.stdout.flush()
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_real_pool_timeout_cleans_slot_and_semaphore(
+    tmp_path: Path,
+    stream: bool,
+) -> None:
+    import asyncio
+    import os
+    from ha_agy_bridge.warm_pool import WarmPool
+
+    token = secrets.token_urlsafe(24)
+    pid_path = tmp_path / "agy.pids"
+    agy_bin = _write_slow_fake_agy(tmp_path / "agy", pid_path)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        home_dir=tmp_path / "data" / "home",
+        slots_dir=tmp_path / "data" / "slots",
+        agy_bin=agy_bin,
+        default_model="gemini-helium-low",
+        warm_pool_size=0,
+        max_concurrent_requests=1,
+        acquire_timeout_s=1.0,
+        request_timeout_s=10.0,
+        max_request_timeout_s=30.0,
+        drain_timeout_s=2.0,
+        api_key=SecretStr(token),
+    )
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        app = create_openai_app(
+            settings,
+            FakeServerMgr(),  # type: ignore[arg-type]
+            pool,
+            FakeAuthMgr(),  # type: ignore[arg-type]
+        )
+        prompt = "STREAM_DELAY" if stream else "SLOW_TURN"
+        async with _client_for(app) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "model": "gemini-helium-low",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": stream,
+                    "timeout": 0.1,
+                },
+            )
+            if stream:
+                assert resp.status_code == 200
+                chunks, done = _parse_sse(resp.text)
+                assert done is True
+                error_chunks = [c for c in chunks if "error" in c]
+                assert len(error_chunks) == 1
+                assert error_chunks[0]["error"]["type"] == "server_error"
+            else:
+                assert resp.status_code == 502
+
+            status = pool.status()
+            assert status["in_flight"] == 0
+            assert status["busy_slots"] == 0
+            assert list(settings.slots_dir.iterdir()) == []
+
+            for line in pid_path.read_text(encoding="utf-8").splitlines():
+                pid = int(line)
+                for _ in range(40):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(f"Timed out fake agy pid {pid} still alive")
+
+            # Verify semaphore release by serving a follow-up request with max_concurrent_requests=1.
+            followup = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "model": "gemini-helium-low",
+                    "messages": [{"role": "user", "content": "ok"}],
+                    "stream": False,
+                    "timeout": 5.0,
+                },
+            )
+            assert followup.status_code == 200
+            assert followup.json()["choices"][0]["message"]["content"] == "veloce"
+    finally:
+        await pool.pause_and_stop(timeout=2.0)

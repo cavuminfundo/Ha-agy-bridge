@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from .const import REQUEST_TIMEOUT_TRANSPORT_MARGIN_S
+
 
 class AgyBridgeError(Exception):
     """Base error raised by AgyBridgeClient."""
@@ -80,9 +82,15 @@ class AgyBridgeClient:
         method: str,
         path: str,
         json_body: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        request_kwargs: dict[str, Any] = {"json": json_body}
+        # Omit timeout when None so httpx keeps the client default instead of disabling timeouts.
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
         try:
-            response = await self._client.request(method, path, json=json_body)
+            response = await self._client.request(method, path, **request_kwargs)
         except (httpx.TimeoutException, httpx.RequestError) as exc:
             raise AgyUnavailableError(f"Bridge connection failed: {exc}") from exc
 
@@ -116,6 +124,8 @@ class AgyBridgeClient:
         model: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
@@ -124,13 +134,25 @@ class AgyBridgeClient:
         }
         if tools is not None:
             body["tools"] = tools
-        return await self._request("POST", "/v1/chat/completions", json_body=body)
+        request_timeout: float | None = None
+        if timeout is not None:
+            timeout_s = float(timeout)
+            body["timeout"] = timeout_s
+            request_timeout = timeout_s + REQUEST_TIMEOUT_TRANSPORT_MARGIN_S
+        return await self._request(
+            "POST",
+            "/v1/chat/completions",
+            json_body=body,
+            timeout=request_timeout,
+        )
 
     async def chat_completions_stream(
         self,
         model: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         body: dict[str, Any] = {
             "model": model,
@@ -139,9 +161,14 @@ class AgyBridgeClient:
         }
         if tools is not None:
             body["tools"] = tools
+        stream_kwargs: dict[str, Any] = {"json": body}
+        if timeout is not None:
+            timeout_s = float(timeout)
+            body["timeout"] = timeout_s
+            stream_kwargs["timeout"] = timeout_s + REQUEST_TIMEOUT_TRANSPORT_MARGIN_S
 
         try:
-            async with self._client.stream("POST", "/v1/chat/completions", json=body) as response:
+            async with self._client.stream("POST", "/v1/chat/completions", **stream_kwargs) as response:
                 if response.status_code >= 400:
                     # Streaming responses are unread by default; load body before raising.
                     await response.aread()

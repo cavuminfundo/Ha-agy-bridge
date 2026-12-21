@@ -40,10 +40,12 @@
         "data": {
           "model": "Modello",
           "system_prompt": "System Prompt",
-          "llm_hass_api": "Controllo di Home Assistant"
+          "llm_hass_api": "Controllo di Home Assistant",
+          "request_timeout": "Timeout richiesta (secondi)"
         },
         "data_description": {
-          "llm_hass_api": "Seleziona quali LLM API di Home Assistant (come Assist) questo agente può usare per controllare le entità esposte. Lascia vuoto per la modalità solo chat."
+          "llm_hass_api": "Seleziona quali LLM API di Home Assistant (come Assist) questo agente può usare per controllare le entità esposte. Lascia vuoto per la modalità solo chat.",
+          "request_timeout": "Tempo massimo (10-300 secondi) di attesa per una singola risposta di Antigravity Bridge prima del timeout."
         }
       }
     }

@@ -9,6 +9,9 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResu
 from homeassistant.core import callback
 from homeassistant.helpers import llm
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -24,14 +27,19 @@ from .const import (
     CONF_LLM_HASS_API,
     CONF_MODEL,
     CONF_PORT,
+    CONF_REQUEST_TIMEOUT,
     CONF_SYSTEM_PROMPT,
     CONF_USE_SSL,
     DEFAULT_LLM_HASS_API,
     DEFAULT_MODEL,
     DEFAULT_PORT,
+    DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_USE_SSL,
     DOMAIN,
+    MAX_REQUEST_TIMEOUT,
+    MIN_REQUEST_TIMEOUT,
+    parse_request_timeout,
 )
 
 if TYPE_CHECKING:
@@ -172,6 +180,7 @@ class AgyBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_MODEL: initial_model,
                         CONF_SYSTEM_PROMPT: DEFAULT_SYSTEM_PROMPT,
                         CONF_LLM_HASS_API: list(DEFAULT_LLM_HASS_API),
+                        CONF_REQUEST_TIMEOUT: DEFAULT_REQUEST_TIMEOUT,
                     },
                 )
 
@@ -213,17 +222,20 @@ class AgyBridgeOptionsFlow(OptionsFlow):
             model = str(user_input.get(CONF_MODEL, DEFAULT_MODEL)).strip() or DEFAULT_MODEL
             system_prompt = str(user_input.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT))
             llm_hass_api = _normalize_llm_hass_api(user_input.get(CONF_LLM_HASS_API, []))
+            request_timeout = parse_request_timeout(user_input.get(CONF_REQUEST_TIMEOUT))
             return self.async_create_entry(
                 title="",
                 data={
                     CONF_MODEL: model,
                     CONF_SYSTEM_PROMPT: system_prompt,
                     CONF_LLM_HASS_API: list(llm_hass_api),
+                    CONF_REQUEST_TIMEOUT: request_timeout,
                 },
             )
 
         current_model = str(self._entry.options.get(CONF_MODEL, DEFAULT_MODEL))
         current_prompt = str(self._entry.options.get(CONF_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT))
+        current_timeout = parse_request_timeout(self._entry.options.get(CONF_REQUEST_TIMEOUT))
         if CONF_LLM_HASS_API in self._entry.options:
             current_llm_apis = _normalize_llm_hass_api(self._entry.options[CONF_LLM_HASS_API])
         else:
@@ -274,6 +286,14 @@ class AgyBridgeOptionsFlow(OptionsFlow):
                         options=api_options,
                         multiple=True,
                         mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Optional(CONF_REQUEST_TIMEOUT, default=current_timeout): NumberSelector(
+                    NumberSelectorConfig(
+                        min=MIN_REQUEST_TIMEOUT,
+                        max=MAX_REQUEST_TIMEOUT,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
                     )
                 ),
             }

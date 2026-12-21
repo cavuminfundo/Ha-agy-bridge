@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -11,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 ENV_ALLOWLIST = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"})
 MODEL_PATTERN = re.compile(r"^[a-zA-Z0-9_\-\.:]+$")
@@ -35,9 +36,10 @@ class Settings(BaseModel):
     max_attachments_per_request: int = Field(default=4, ge=1)
     max_attachment_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
     max_total_attachment_bytes: int = Field(default=12 * 1024 * 1024, ge=1)
-    acquire_timeout_s: float = Field(default=10.0, gt=0)
-    request_timeout_s: float = Field(default=60.0, gt=0)
-    drain_timeout_s: float = Field(default=15.0, gt=0)
+    acquire_timeout_s: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    request_timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    max_request_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    drain_timeout_s: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     api_port: int = Field(default=8000, ge=1, le=65535)
     ingress_port: int = Field(default=8099, ge=1, le=65535)
     ingress_allowed_ips: tuple[str, ...] = ("172.30.32.2",)
@@ -50,6 +52,21 @@ class Settings(BaseModel):
     @classmethod
     def _check_default_model(cls, value: str) -> str:
         return validate_model(value)
+
+    @field_validator("request_timeout_s", "max_request_timeout_s", "acquire_timeout_s", "drain_timeout_s", mode="before")
+    @classmethod
+    def _check_timeout(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Timeout value must not be a boolean")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Timeout value must be finite")
+        return value
+
+    @model_validator(mode="after")
+    def _check_timeout_bounds(self) -> Settings:
+        if self.request_timeout_s > self.max_request_timeout_s:
+            raise ValueError("request_timeout_s must be <= max_request_timeout_s")
+        return self
 
 
 def _parse_bool(value: Any) -> bool:
@@ -110,6 +127,8 @@ def load_settings(
         "AGY_MAX_ATTACHMENTS_PER_REQUEST": ("max_attachments_per_request", int),
         "AGY_MAX_ATTACHMENT_BYTES": ("max_attachment_bytes", int),
         "AGY_MAX_TOTAL_ATTACHMENT_BYTES": ("max_total_attachment_bytes", int),
+        "REQUEST_TIMEOUT_S": ("request_timeout_s", float),
+        "MAX_REQUEST_TIMEOUT_S": ("max_request_timeout_s", float),
         "API_PORT": ("api_port", int),
         "INGRESS_PORT": ("ingress_port", int),
         "STANDALONE_MODE": ("standalone_mode", _parse_bool),
@@ -151,9 +170,10 @@ def load_settings(
         max_attachments_per_request=int(merged.get("max_attachments_per_request", 4)),
         max_attachment_bytes=int(merged.get("max_attachment_bytes", 5 * 1024 * 1024)),
         max_total_attachment_bytes=int(merged.get("max_total_attachment_bytes", 12 * 1024 * 1024)),
-        acquire_timeout_s=float(merged.get("acquire_timeout_s", 10.0)),
-        request_timeout_s=float(merged.get("request_timeout_s", 60.0)),
-        drain_timeout_s=float(merged.get("drain_timeout_s", 15.0)),
+        acquire_timeout_s=merged.get("acquire_timeout_s", 10.0),
+        request_timeout_s=merged.get("request_timeout_s", 60.0),
+        max_request_timeout_s=merged.get("max_request_timeout_s", 300.0),
+        drain_timeout_s=merged.get("drain_timeout_s", 15.0),
         api_port=int(merged.get("api_port", 8000)),
         ingress_port=int(merged.get("ingress_port", 8099)),
         ingress_allowed_ips=allowed_ips,

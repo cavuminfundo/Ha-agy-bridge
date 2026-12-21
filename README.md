@@ -23,7 +23,7 @@
 - **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`, `/health`)**: works with Home Assistant Assist and any OpenAI-compatible client (both SSE streaming and non-streaming).
 - **Native Home Assistant LLM API & Real-Time SSE Streaming**: controls exposed entities via Assist (or other registered LLM APIs) using native `ChatLog` streaming deltas (`_attr_supports_streaming = True`, tool calling loop up to 10 iterations) and a configurable `llm_hass_api` selector.
 - **Vision & Image Attachments (`ai_task` + `conversation`)**: analyze camera snapshots and user-attached images (`JPEG`, `PNG`, `WebP`, `GIF`) in both Assist conversations and `ai_task.generate_data` (including alongside `structure` schemas), backed by base64 data URI validation and isolated slot materialization.
-- **Structured AI Task (`GENERATE_DATA`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation) and image attachments for Home Assistant AI automations.
+- **Structured AI Task (`GENERATE_DATA` & `EVALUATE`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation), image attachments, and native `ai_task.evaluate` (`noul`, `choice`, and `score` questions over `state` and/or attachments).
 - **Bridge Diagnostics & Status Entities**: 8 diagnostic entities (`connected`, `authenticated`, `cli_update_available`, `ready_slots`, `active_model`, `warm_hit_rate`, `requests_served`, `cli_version`) polling `/health` every 30s (zero-I/O in-memory cache on the backend) plus native HA diagnostics export with automatic `api_key` redaction.
 - **Automated CI/CD & HACS Releases**: GitHub Actions builds multi-arch GHCR images on `main` and automatically creates GitHub Releases from `ha_agy_bridge/CHANGELOG.md` on `v*` tags.
 
@@ -32,7 +32,7 @@ Home Assistant (Assist / Voice / AI Task)
   └── Custom Integration (ha_agy_bridge)
         ├── mDNS Auto-Discovery (_ha-agy-bridge._tcp.local.)
         ├── Conversation (SSE streaming + Vision + native ChatLog tool calling)
-        ├── AI Task (GENERATE_DATA + Vision + structured JSON validation)
+        ├── AI Task (GENERATE_DATA + EVALUATE [noul/choice/score] + Vision + structured JSON validation)
         ├── Diagnostic Entities (connected, authenticated, cli_update_available, ready_slots, active_model, warm_hit_rate, requests_served, cli_version)
         └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models, GET /health)
               │
@@ -100,20 +100,23 @@ Configurable under **Settings → Add-ons → HA-Agy-Bridge → Configuration**:
 | `default_model` | `gemini-helium-low` | Default model pre-warmed by the Warm Pool. |
 | `warm_pool_size` | `2` | Number of pre-warmed `agy` slots kept ready (0–16). |
 | `max_concurrent_requests` | `4` | Maximum concurrent requests served by the bridge (1–32). |
+| `request_timeout_s` | `60` | Default per-request execution timeout in seconds (10–300). |
+| `max_request_timeout_s` | `300` | Server-side upper bound in seconds for per-request `timeout` overrides (10–600). |
 | `api_port` | `8000` | Port for the OpenAI-compatible API. |
 | `update_policy` | `manual` | `agy` CLI update policy: `manual`, `nightly`, `on_start`. |
 | `log_level` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
-### Model Selection, System Prompt & Home Assistant Control (HA Integration)
+### Model Selection, System Prompt, Request Timeout & Home Assistant Control (HA Integration)
 
 Under **Settings → Devices & services → Antigravity Bridge → Configure**, you can:
 - Select any model dynamically returned by `GET /v1/models` (`gemini-helium-low` is recommended for low-latency voice).
 - Set an optional **System Prompt** for Assist conversations.
 - Choose which Home Assistant LLM APIs (**Control Home Assistant**, `llm_hass_api`) the agent can invoke (defaults to `Assist`; leave empty for chat-only mode).
+- Configure the **Request timeout** (`request_timeout`, `10–300` seconds, default `60`), propagated per request to `/v1/chat/completions` (clamped by `max_request_timeout_s` on the backend) while keeping `/health` and `/v1/models` on the short default timeout.
 
-### Vision & Image Attachments (`ai_task` & `conversation`)
+### Vision, Image Attachments & `ai_task.evaluate` (`ai_task` & `conversation`)
 
-Both `ai_task` (`AITaskEntityFeature.SUPPORT_ATTACHMENTS`, including with `structure`) and `conversation` (`ConversationEntityFeature.SUPPORT_ATTACHMENTS`) support image attachments:
+Both `ai_task` (`AITaskEntityFeature.GENERATE_DATA`, `SUPPORT_ATTACHMENTS`, and `EVALUATE`) and `conversation` (`ConversationEntityFeature.SUPPORT_ATTACHMENTS`) support image attachments, and `AgyBridgeAITaskEntity` natively implements `ai_task.evaluate` for single-shot batch evaluation of `noul`, `choice`, and `score` questions over `state`, `attachments`, or both with strict probability validation and normalization:
 
 - **Supported formats**: `JPEG` (`image/jpeg`/`image/jpg`), `PNG` (`image/png`), `WebP` (`image/webp`), `GIF` (`image/gif`).
 - **Default limits**: up to **4** images per request, **5 MiB** per image, **12 MiB** total attachment payload per request (and an ASGI HTTP `413 Payload Too Large` guard at ~20 MiB).

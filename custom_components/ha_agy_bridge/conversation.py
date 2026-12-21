@@ -29,12 +29,14 @@ from .client import (
 from .const import (
     CONF_LLM_HASS_API,
     CONF_MODEL,
+    CONF_REQUEST_TIMEOUT,
     CONF_SYSTEM_PROMPT,
     DEFAULT_LLM_HASS_API,
     DEFAULT_MODEL,
     DEFAULT_SYSTEM_PROMPT,
     DOMAIN,
     MAX_TOOL_ITERATIONS,
+    parse_request_timeout,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -441,6 +443,7 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
             return err.as_conversation_result()
 
         model = str(self._entry.options.get(CONF_MODEL, DEFAULT_MODEL))
+        request_timeout = parse_request_timeout(self._entry.options.get(CONF_REQUEST_TIMEOUT))
         client: AgyBridgeClient = self._entry.runtime_data
         tools: list[dict[str, Any]] | None = None
         if chat_log.llm_api and chat_log.llm_api.tools:
@@ -467,6 +470,7 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
                         model=model,
                         messages=messages,
                         tools=tools,
+                        timeout=request_timeout,
                     )
                 ) as stream:
                     async for _ in chat_log.async_add_delta_content_stream(
