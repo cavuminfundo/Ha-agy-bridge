@@ -23,6 +23,7 @@ from .tool_adapter import (
     ToolStreamParser,
     extract_messages_and_attachments,
 )
+from .updater import UpdaterManager
 from .warm_pool import (
     AgyEvent,
     AgyProcessError,
@@ -221,6 +222,7 @@ def create_openai_app(
     server_mgr: AgyServerManager,
     warm_pool: WarmPool,
     auth_mgr: AuthManager,
+    updater_mgr: UpdaterManager | None = None,
 ) -> FastAPI:
     app = FastAPI(title="HA-Agy-Bridge OpenAI API", version=__version__)
     max_body_bytes = max(
@@ -246,10 +248,33 @@ def create_openai_app(
             and server_mgr.state == ServerState.RUNNING
             and pool_status.get("state") == PoolState.RUNNING.value
         )
+        warm_hits = int(pool_status.get("warm_hits", 0))
+        on_demand_spawns = int(pool_status.get("on_demand_spawns", 0))
+        total = warm_hits + on_demand_spawns
+        requests_served = int(pool_status["requests_served"]) if "requests_served" in pool_status else total
+        warm_hit_rate = (
+            pool_status["warm_hit_rate"]
+            if "warm_hit_rate" in pool_status
+            else (round((warm_hits / total) * 100.0, 1) if total > 0 else None)
+        )
+        cli_info = (
+            updater_mgr.cached_status()
+            if updater_mgr is not None
+            else {
+                "cli_version": None,
+                "cli_latest_version": None,
+                "cli_update_available": False,
+            }
+        )
         return {
             "status": "ok" if healthy else "degraded",
             "authenticated": auth_status.authenticated,
             "ready_slots": int(pool_status.get("ready_slots", 0)),
+            "warm_hits": warm_hits,
+            "on_demand_spawns": on_demand_spawns,
+            "requests_served": requests_served,
+            "warm_hit_rate": warm_hit_rate,
+            **cli_info,
         }
 
     @app.get("/v1/models", dependencies=[Depends(require_bearer)])

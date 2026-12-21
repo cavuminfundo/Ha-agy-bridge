@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from typing import Any
+
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
@@ -31,17 +34,19 @@ async def async_setup_entry(
         [
             AgyBridgeReadySlotsSensor(entry, coordinator),
             AgyBridgeActiveModelSensor(entry),
+            AgyBridgeWarmHitRateSensor(entry, coordinator),
+            AgyBridgeRequestsServedSensor(entry, coordinator),
+            AgyBridgeCliVersionSensor(entry, coordinator),
         ]
     )
 
 
-class AgyBridgeReadySlotsSensor(
+class _AgyBridgeHealthSensor(
     CoordinatorEntity[AgyBridgeHealthCoordinator], SensorEntity
 ):
     _attr_has_entity_name = True
-    _attr_translation_key = "ready_slots"
-    _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key: str
 
     def __init__(
         self,
@@ -49,19 +54,73 @@ class AgyBridgeReadySlotsSensor(
         coordinator: AgyBridgeHealthCoordinator,
     ) -> None:
         super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_ready_slots"
+        self._attr_unique_id = f"{entry.entry_id}_{self._attr_translation_key}"
         self._attr_device_info = _build_device_info(entry)
+
+    def _health_data(self) -> dict[str, Any] | None:
+        data = self.coordinator.data
+        if not self.coordinator.last_update_success or not isinstance(data, dict):
+            return None
+        return data
+
+
+class AgyBridgeReadySlotsSensor(_AgyBridgeHealthSensor):
+    _attr_translation_key = "ready_slots"
+    _attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     def native_value(self) -> int | None:
-        data = self.coordinator.data
-        if not self.coordinator.last_update_success or not isinstance(data, dict):
+        data = self._health_data()
+        if data is None:
             return None
         ready_slots = data.get("ready_slots")
         # Reject bool because isinstance(True, int) is True in Python.
         if isinstance(ready_slots, bool) or not isinstance(ready_slots, int):
             return None
         return ready_slots
+
+
+class AgyBridgeWarmHitRateSensor(_AgyBridgeHealthSensor):
+    _attr_translation_key = "warm_hit_rate"
+    _attr_native_unit_of_measurement = "%"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        data = self._health_data()
+        if data is None:
+            return None
+        val = data.get("warm_hit_rate")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        return float(val)
+
+
+class AgyBridgeRequestsServedSensor(_AgyBridgeHealthSensor):
+    _attr_translation_key = "requests_served"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    @property
+    def native_value(self) -> int | None:
+        data = self._health_data()
+        if data is None:
+            return None
+        val = data.get("requests_served")
+        if isinstance(val, bool) or not isinstance(val, int):
+            return None
+        return val
+
+
+class AgyBridgeCliVersionSensor(_AgyBridgeHealthSensor):
+    _attr_translation_key = "cli_version"
+
+    @property
+    def native_value(self) -> str | None:
+        data = self._health_data()
+        if data is None:
+            return None
+        val = data.get("cli_version")
+        return val.strip() if isinstance(val, str) and val.strip() else None
 
 
 class AgyBridgeActiveModelSensor(SensorEntity):

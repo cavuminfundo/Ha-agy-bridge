@@ -69,7 +69,7 @@ async def run(settings: Settings | None = None) -> None:
     updater_mgr = UpdaterManager(cfg, server_mgr, warm_pool, auth_mgr)
     discovery = DiscoveryBroadcaster(api_port=cfg.api_port, version=__version__)
 
-    openai_app = create_openai_app(cfg, server_mgr, warm_pool, auth_mgr)
+    openai_app = create_openai_app(cfg, server_mgr, warm_pool, auth_mgr, updater_mgr=updater_mgr)
     ingress_app = create_ingress_app(cfg, server_mgr, warm_pool, auth_mgr, updater_mgr)
     openai_server = _build_uvicorn_server(openai_app, cfg.api_port, cfg.log_level)
     ingress_server = _build_uvicorn_server(ingress_app, cfg.ingress_port, cfg.log_level)
@@ -103,6 +103,12 @@ async def run(settings: Settings | None = None) -> None:
                     update_result.rolled_back,
                 )
                 auth_status = await auth_mgr.get_status()
+
+        if updater_mgr.cached_status()["cli_version"] is None:
+            try:
+                await updater_mgr.get_current_version()
+            except Exception as exc:
+                logger.warning("Startup CLI version check failed: %s", exc)
 
         if auth_status.authenticated:
             if server_mgr.state != ServerState.RUNNING:

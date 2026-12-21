@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] (2026-12-21)
+
+- **Extended Warm Pool Metrics & CLI Status in `GET /health` (`warm_pool.py`, `api_openai.py`, `main.py`)**: Expose `warm_hits`, `on_demand_spawns`, `requests_served`, and `warm_hit_rate` from the Warm Pool alongside `cli_version`, `cli_latest_version`, and `cli_update_available` via a zero-I/O in-memory cache (no subprocess invocations and no external HTTP calls per `/health` poll).
+- **Safe Cache Lifecycle in `UpdaterManager` (`updater.py`)**: Populate the version cache on startup if missing after `on_start`, preserve cached values across transient HTTP errors, restore previous state on `perform_update()` rollback, and invalidate stale cache on `recover_from_backup_if_needed()`.
+- **4 New Home Assistant Diagnostic Entities (`sensor.py`, `binary_sensor.py`, `strings.json`, `translations/en.json`, `translations/it.json`)**:
+  - `sensor`: `warm_hit_rate` (`%`, `measurement`), `requests_served` (`total_increasing`), and `cli_version`.
+  - `binary_sensor`: `cli_update_available` (`device_class: update`) exposing `installed_version` and `latest_version` extra state attributes, with full EN/IT translations.
+- **Italiano (Riepilogo `0.5.0`)**: Metriche estese del Warm Pool (`warm_hits`, `on_demand_spawns`, `requests_served`, `warm_hit_rate`) e stato della CLI `agy` (`cli_version`, `cli_latest_version`, `cli_update_available`) esposti in `GET /health` tramite cache in memoria a zero-I/O (zero subprocess e zero chiamate HTTP esterne ad ogni poll); gestione sicura della cache in `UpdaterManager` (popolata allo startup se mancante dopo `on_start`, preservata su errori HTTP transitori, ripristinata in caso di rollback di `perform_update()` e invalidata in `recover_from_backup_if_needed()`); 4 nuove entità diagnostiche Home Assistant (`sensor`: `warm_hit_rate`, `requests_served`, `cli_version`; `binary_sensor`: `cli_update_available` con `device_class: update` e attributi `installed_version` / `latest_version`) con traduzioni complete EN/IT.
+
 ## [0.4.0] (2026-12-21)
 
 - **Vision / Image Attachments in Home Assistant (`ai_task.py`, `conversation.py`)**: Enable `AITaskEntityFeature.SUPPORT_ATTACHMENTS` (including combined use with `structure` schemas) and `ConversationEntityFeature.SUPPORT_ATTACHMENTS`, with per-turn attachment caching across tool-calling loops, graceful degradation when historical attachments are no longer available on disk, and support for image-only user messages.

@@ -114,7 +114,18 @@ async def test_health_public_and_no_secrets(tmp_path: Path) -> None:
     async with _client_for(app) as client:
         resp = await client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "authenticated": True, "ready_slots": 2}
+    assert resp.json() == {
+        "status": "ok",
+        "authenticated": True,
+        "ready_slots": 2,
+        "warm_hits": 0,
+        "on_demand_spawns": 0,
+        "requests_served": 0,
+        "warm_hit_rate": None,
+        "cli_version": None,
+        "cli_latest_version": None,
+        "cli_update_available": False,
+    }
     assert token not in resp.text
 
 
@@ -129,7 +140,18 @@ async def test_health_degraded_when_unauthenticated(tmp_path: Path) -> None:
     async with _client_for(app) as client:
         resp = await client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "degraded", "authenticated": False, "ready_slots": 0}
+    assert resp.json() == {
+        "status": "degraded",
+        "authenticated": False,
+        "ready_slots": 0,
+        "warm_hits": 0,
+        "on_demand_spawns": 0,
+        "requests_served": 0,
+        "warm_hit_rate": None,
+        "cli_version": None,
+        "cli_latest_version": None,
+        "cli_update_available": False,
+    }
 
 
 async def test_bearer_auth_and_models_list(tmp_path: Path) -> None:
@@ -478,3 +500,112 @@ async def test_chat_completions_rejects_oversized_chunked_body_413(tmp_path: Pat
     assert resp.status_code == 413
     assert resp.json() == {"detail": "Request body too large"}
     assert pool.calls == []
+
+
+async def test_health_with_metrics_and_cached_cli_zero_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ha_agy_bridge.updater as updater_mod
+    from ha_agy_bridge.updater import UpdaterManager
+
+    class _MetricsPool(FakeWarmPool):
+        def status(self) -> dict[str, Any]:
+            return {
+                "state": PoolState.RUNNING.value,
+                "ready_slots": 1,
+                "busy_slots": 0,
+                "warm_hits": 3,
+                "on_demand_spawns": 1,
+            }
+
+    token = secrets.token_urlsafe(24)
+    settings = _make_settings(tmp_path, token)
+    server_mgr = FakeServerMgr(ServerState.RUNNING)
+    pool = _MetricsPool()
+    auth_mgr = FakeAuthMgr(authenticated=True)
+    updater_mgr = UpdaterManager(
+        settings,
+        server_mgr,  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        auth_mgr,  # type: ignore[arg-type]
+    )
+
+    async def _fake_run_cli(*_args: str, **_kwargs: Any) -> tuple[int, str, str]:
+        return 0, "1.6.1\n", ""
+
+    monkeypatch.setattr(updater_mgr, "_run_cli", _fake_run_cli)
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"latest": {"cli": {"version": "1.7.0"}}})
+
+    real_async_client = httpx.AsyncClient
+
+    class _MockClient(real_async_client):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(updater_mod.httpx, "AsyncClient", _MockClient)
+    await updater_mgr.check_update()
+
+    app = create_openai_app(
+        settings,
+        server_mgr,  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        auth_mgr,  # type: ignore[arg-type]
+        updater_mgr=updater_mgr,
+    )
+    # Build the ASGI client before forbidding new httpx.AsyncClient calls from the endpoint.
+    async with real_async_client(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        def _forbid(*_args: object, **_kwargs: object) -> Any:
+            raise AssertionError("GET /health must not invoke subprocess or external HTTP")
+
+        monkeypatch.setattr(updater_mod.asyncio, "create_subprocess_exec", _forbid)
+        monkeypatch.setattr(updater_mod.httpx, "AsyncClient", _forbid)
+        monkeypatch.setattr(updater_mgr, "get_current_version", _forbid)
+        monkeypatch.setattr(updater_mgr, "check_update", _forbid)
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "ok",
+        "authenticated": True,
+        "ready_slots": 1,
+        "warm_hits": 3,
+        "on_demand_spawns": 1,
+        "requests_served": 4,
+        "warm_hit_rate": 75.0,
+        "cli_version": "1.6.1",
+        "cli_latest_version": "1.7.0",
+        "cli_update_available": True,
+    }
+
+
+async def test_health_uses_explicit_pool_metrics_when_present(tmp_path: Path) -> None:
+    class _ExplicitMetricsPool(FakeWarmPool):
+        def status(self) -> dict[str, Any]:
+            return {
+                "state": PoolState.RUNNING.value,
+                "ready_slots": 2,
+                "busy_slots": 0,
+                "warm_hits": 2,
+                "on_demand_spawns": 1,
+                "requests_served": 3,
+                "warm_hit_rate": 66.7,
+            }
+
+    token = secrets.token_urlsafe(24)
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(ServerState.RUNNING),  # type: ignore[arg-type]
+        _ExplicitMetricsPool(),  # type: ignore[arg-type]
+        FakeAuthMgr(authenticated=True),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["requests_served"] == 3
+    assert resp.json()["warm_hit_rate"] == 66.7

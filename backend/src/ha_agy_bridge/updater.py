@@ -118,6 +118,8 @@ class UpdaterManager:
         self._releases_url = releases_url
         self._tmp_dir: Path = settings.data_dir / "updater_tmp"
         self._lock = asyncio.Lock()
+        self._cached_current_version: str | None = None
+        self._last_update_status: UpdateStatus | None = None
 
     def _backup_path(self) -> Path:
         return self._settings.agy_bin.parent / f"{self._settings.agy_bin.name}.bak"
@@ -155,11 +157,23 @@ class UpdaterManager:
         finally:
             clear_dir_contents(self._tmp_dir)
 
+    def cached_status(self) -> dict[str, Any]:
+        current = self._cached_current_version
+        latest = self._last_update_status.latest_version if self._last_update_status else None
+        return {
+            "cli_version": current,
+            "cli_latest_version": latest,
+            "cli_update_available": _is_newer(current, latest) if (current and latest) else False,
+        }
+
     async def get_current_version(self) -> str | None:
         rc, out, _ = await self._run_cli("--version", timeout_s=10.0)
         if rc != 0:
             return None
-        return _extract_version(out)
+        version = _extract_version(out)
+        if version is not None:
+            self._cached_current_version = version
+        return version
 
     async def check_update(self) -> UpdateStatus:
         current = await self.get_current_version()
@@ -177,12 +191,14 @@ class UpdaterManager:
                 error=str(exc),
             )
         available = _is_newer(current, latest)
-        return UpdateStatus(
+        status = UpdateStatus(
             current_version=current,
             latest_version=latest,
             update_available=available,
             state="update_available" if available else "up_to_date",
         )
+        self._last_update_status = status
+        return status
 
     async def recover_from_backup_if_needed(self) -> bool:
         bak = self._backup_path()
@@ -191,6 +207,7 @@ class UpdaterManager:
         if await self.get_current_version() is not None:
             return False
         os.replace(bak, self._settings.agy_bin)
+        self._cached_current_version = None
         return True
 
     async def perform_update(self) -> UpdateResult:
@@ -224,6 +241,16 @@ class UpdaterManager:
                     await self._warm_pool.resume()
 
                 bak.unlink(missing_ok=True)
+                self._cached_current_version = new_version
+                prev_latest = self._last_update_status.latest_version if self._last_update_status else None
+                latest = prev_latest if prev_latest else new_version
+                available = _is_newer(new_version, latest) if (new_version and latest) else False
+                self._last_update_status = UpdateStatus(
+                    current_version=new_version,
+                    latest_version=latest,
+                    update_available=available,
+                    state="update_available" if available else "up_to_date",
+                )
                 if was_authenticated:
                     try:
                         await self._auth_mgr.get_models(force_refresh=True)
@@ -245,6 +272,7 @@ class UpdaterManager:
                 if backed_up and bak.exists():
                     os.replace(bak, self._settings.agy_bin)
                     rolled_back = True
+                    self._cached_current_version = previous_version
                 if was_authenticated:
                     try:
                         await self._server_mgr.start()

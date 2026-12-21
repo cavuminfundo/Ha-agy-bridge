@@ -1,5 +1,5 @@
 name: HA-Agy-Bridge
-version: "0.4.0"
+version: "0.5.0"
 slug: ha_agy_bridge
 url: "https://github.com/cavuminfundo/ha-agy-bridge"
 image: "ghcr.io/cavuminfundo/ha-agy-bridge-{arch}"

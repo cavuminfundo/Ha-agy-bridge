@@ -24,7 +24,7 @@
 - **Native Home Assistant LLM API & Real-Time SSE Streaming**: controls exposed entities via Assist (or other registered LLM APIs) using native `ChatLog` streaming deltas (`_attr_supports_streaming = True`, tool calling loop up to 10 iterations) and a configurable `llm_hass_api` selector.
 - **Vision & Image Attachments (`ai_task` + `conversation`)**: analyze camera snapshots and user-attached images (`JPEG`, `PNG`, `WebP`, `GIF`) in both Assist conversations and `ai_task.generate_data` (including alongside `structure` schemas), backed by base64 data URI validation and isolated slot materialization.
 - **Structured AI Task (`GENERATE_DATA`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation) and image attachments for Home Assistant AI automations.
-- **Bridge Diagnostics & Status Entities**: diagnostic entities (`connected`, `authenticated`, `ready_slots`, `active_model`) polling `/health` every 30s plus native HA diagnostics export with automatic `api_key` redaction.
+- **Bridge Diagnostics & Status Entities**: 8 diagnostic entities (`connected`, `authenticated`, `cli_update_available`, `ready_slots`, `active_model`, `warm_hit_rate`, `requests_served`, `cli_version`) polling `/health` every 30s (zero-I/O in-memory cache on the backend) plus native HA diagnostics export with automatic `api_key` redaction.
 - **Automated CI/CD & HACS Releases**: GitHub Actions builds multi-arch GHCR images on `main` and automatically creates GitHub Releases from `ha_agy_bridge/CHANGELOG.md` on `v*` tags.
 
 ```text
@@ -33,7 +33,7 @@ Home Assistant (Assist / Voice / AI Task)
         ├── mDNS Auto-Discovery (_ha-agy-bridge._tcp.local.)
         ├── Conversation (SSE streaming + Vision + native ChatLog tool calling)
         ├── AI Task (GENERATE_DATA + Vision + structured JSON validation)
-        ├── Diagnostic Entities (connected, authenticated, ready_slots, active_model)
+        ├── Diagnostic Entities (connected, authenticated, cli_update_available, ready_slots, active_model, warm_hit_rate, requests_served, cli_version)
         └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models, GET /health)
               │
               ▼
@@ -150,6 +150,23 @@ data:
 | `on_start` | Checks and updates at container startup before warming the pool. |
 
 Every update runs under an exclusive lock with safe pool draining, atomic backup of the previous binary, and automatic rollback on failure.
+
+### Diagnostic Entities & `GET /health`
+
+The integration exposes 8 diagnostic entities under the **Antigravity Bridge** service device (polled every 30s from `GET /health` using a zero-I/O in-memory cache):
+
+| Entity | Platform | Description |
+| :--- | :--- | :--- |
+| `connected` | `binary_sensor` | Bridge reachability and healthy pool/server state (`connectivity`). |
+| `authenticated` | `binary_sensor` | Whether the `agy` CLI has an active Google OAuth session. |
+| `cli_update_available` | `binary_sensor` | Update status (`device_class: update`) with `installed_version` and `latest_version` attributes. |
+| `ready_slots` | `sensor` | Number of pre-warmed `agy` slots currently ready. |
+| `active_model` | `sensor` | Model currently configured in the HA integration options. |
+| `warm_hit_rate` | `sensor` | Percentage (`%`) of requests served by pre-warmed slots. |
+| `requests_served` | `sensor` | Total number of requests served (`total_increasing`). |
+| `cli_version` | `sensor` | Installed `agy` CLI version string. |
+
+`GET /health` returns: `status`, `authenticated`, `ready_slots`, `warm_hits`, `on_demand_spawns`, `requests_served`, `warm_hit_rate`, `cli_version`, `cli_latest_version`, and `cli_update_available`.
 
 ---
 

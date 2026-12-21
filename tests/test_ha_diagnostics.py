@@ -36,6 +36,11 @@ class _HealthServerState:
             "status": "ok",
             "authenticated": True,
             "ready_slots": 2,
+            "warm_hit_rate": 75.5,
+            "requests_served": 12,
+            "cli_version": "1.2.3",
+            "cli_latest_version": "1.3.0",
+            "cli_update_available": True,
         }
 
 
@@ -189,6 +194,7 @@ def _install_ha_diagnostic_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, A
 
     class _BinarySensorDeviceClass(enum.Enum):
         CONNECTIVITY = "connectivity"
+        UPDATE = "update"
 
     class _BinarySensorEntity:
         pass
@@ -200,6 +206,7 @@ def _install_ha_diagnostic_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, A
 
     class _SensorStateClass(enum.Enum):
         MEASUREMENT = "measurement"
+        TOTAL_INCREASING = "total_increasing"
 
     class _SensorEntity:
         pass
@@ -353,6 +360,11 @@ async def test_coordinator_health_ok_and_failure(
             "status": "ok",
             "authenticated": True,
             "ready_slots": 2,
+            "warm_hit_rate": 75.5,
+            "requests_served": 12,
+            "cli_version": "1.2.3",
+            "cli_latest_version": "1.3.0",
+            "cli_update_available": True,
         }
         assert state.requests[-1]["path"] == "/health"
 
@@ -406,11 +418,12 @@ async def test_binary_sensors_reflect_health_state(
 
         added: list[Any] = []
         await bs_mod.async_setup_entry(hass, entry, added.extend)
-        assert len(added) == 2
+        assert len(added) == 3
 
         by_key = {ent._attr_translation_key: ent for ent in added}
         connected = by_key["connected"]
         authenticated = by_key["authenticated"]
+        cli_update = by_key["cli_update_available"]
 
         assert connected._attr_unique_id == f"{entry.entry_id}_connected"
         assert connected._attr_device_class == refs["BinarySensorDeviceClass"].CONNECTIVITY
@@ -422,11 +435,18 @@ async def test_binary_sensors_reflect_health_state(
         assert authenticated._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
         assert authenticated._attr_device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
 
+        assert cli_update._attr_unique_id == f"{entry.entry_id}_cli_update_available"
+        assert cli_update._attr_device_class == refs["BinarySensorDeviceClass"].UPDATE
+        assert cli_update._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
+        assert cli_update._attr_device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
+
         await coordinator.async_refresh()
         assert connected.is_on is True
         assert authenticated.is_on is True
+        assert cli_update.is_on is True
         assert connected.available is True
         assert authenticated.available is True
+        assert cli_update.available is True
 
         state.body = {"status": "degraded", "authenticated": True, "ready_slots": 0}
         await coordinator.async_refresh()
@@ -475,7 +495,7 @@ async def test_sensors_ready_slots_and_active_model(
 
         added: list[Any] = []
         await sensor_mod.async_setup_entry(hass, entry, added.extend)
-        assert len(added) == 2
+        assert len(added) == 5
 
         by_key = {ent._attr_translation_key: ent for ent in added}
         ready_slots = by_key["ready_slots"]
@@ -538,6 +558,11 @@ async def test_diagnostics_redacts_api_key(
             "status": "ok",
             "authenticated": True,
             "ready_slots": 2,
+            "warm_hit_rate": 75.5,
+            "requests_served": 12,
+            "cli_version": "1.2.3",
+            "cli_latest_version": "1.3.0",
+            "cli_update_available": True,
         }
         assert result["health_last_update_success"] is True
         assert _EXPECTED_TOKEN not in json.dumps(result)
@@ -612,16 +637,34 @@ async def test_init_setup_and_unload_registers_platforms_and_coordinator(
 def test_translations_include_diagnostic_entities() -> None:
     expected = {
         "strings.json": {
-            "binary_sensor": ("connected", "authenticated"),
-            "sensor": ("ready_slots", "active_model"),
+            "binary_sensor": ("connected", "authenticated", "cli_update_available"),
+            "sensor": (
+                "ready_slots",
+                "active_model",
+                "warm_hit_rate",
+                "requests_served",
+                "cli_version",
+            ),
         },
         "translations/en.json": {
-            "binary_sensor": ("connected", "authenticated"),
-            "sensor": ("ready_slots", "active_model"),
+            "binary_sensor": ("connected", "authenticated", "cli_update_available"),
+            "sensor": (
+                "ready_slots",
+                "active_model",
+                "warm_hit_rate",
+                "requests_served",
+                "cli_version",
+            ),
         },
         "translations/it.json": {
-            "binary_sensor": ("connected", "authenticated"),
-            "sensor": ("ready_slots", "active_model"),
+            "binary_sensor": ("connected", "authenticated", "cli_update_available"),
+            "sensor": (
+                "ready_slots",
+                "active_model",
+                "warm_hit_rate",
+                "requests_served",
+                "cli_version",
+            ),
         },
     }
     for rel_path, sections in expected.items():
@@ -632,3 +675,212 @@ def test_translations_include_diagnostic_entities() -> None:
             for entity_key in entity_keys:
                 name = data["entity"][domain_key][entity_key]["name"]
                 assert isinstance(name, str) and name.strip()
+
+
+async def test_diagnostic_sensors_v050_validation_and_unavailable(
+    health_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, _port, state = health_server
+    modules = [
+        "custom_components.ha_agy_bridge.coordinator",
+        "custom_components.ha_agy_bridge.sensor",
+    ]
+    loaded, refs = _import_fresh(monkeypatch, modules)
+    coord_mod = loaded[modules[0]]
+    sensor_mod = loaded[modules[1]]
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN, timeout=2.0)
+    try:
+        hass = _FakeHass()
+        entry = _FakeEntry()
+        coordinator = coord_mod.AgyBridgeHealthCoordinator(hass, client)
+        hass.data[DOMAIN] = {entry.entry_id: coordinator}
+
+        added: list[Any] = []
+        await sensor_mod.async_setup_entry(hass, entry, added.extend)
+        by_key = {ent._attr_translation_key: ent for ent in added}
+        warm_hit_rate = by_key["warm_hit_rate"]
+        requests_served = by_key["requests_served"]
+        cli_version = by_key["cli_version"]
+
+        assert warm_hit_rate._attr_unique_id == f"{entry.entry_id}_warm_hit_rate"
+        assert warm_hit_rate._attr_has_entity_name is True
+        assert warm_hit_rate._attr_native_unit_of_measurement == "%"
+        assert warm_hit_rate._attr_state_class == refs["SensorStateClass"].MEASUREMENT
+        assert warm_hit_rate._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
+        assert warm_hit_rate._attr_device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
+
+        assert requests_served._attr_unique_id == f"{entry.entry_id}_requests_served"
+        assert requests_served._attr_has_entity_name is True
+        assert requests_served._attr_state_class == refs["SensorStateClass"].TOTAL_INCREASING
+        assert requests_served._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
+        assert requests_served._attr_device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
+
+        assert cli_version._attr_unique_id == f"{entry.entry_id}_cli_version"
+        assert cli_version._attr_has_entity_name is True
+        assert getattr(cli_version, "_attr_state_class", None) is None
+        assert cli_version._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
+        assert cli_version._attr_device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
+
+        state.body = {
+            "status": "ok",
+            "authenticated": True,
+            "ready_slots": 2,
+            "warm_hit_rate": 50,
+            "requests_served": 0,
+            "cli_version": " 1.2.3 ",
+        }
+        await coordinator.async_refresh()
+        assert warm_hit_rate.native_value == 50.0
+        assert type(warm_hit_rate.native_value) is float
+        assert requests_served.native_value == 0
+        assert type(requests_served.native_value) is int
+        assert cli_version.native_value == "1.2.3"
+
+        state.body = {
+            "status": "ok",
+            "authenticated": True,
+            "ready_slots": 2,
+            "warm_hit_rate": 62.5,
+            "requests_served": 7,
+            "cli_version": "   ",
+        }
+        await coordinator.async_refresh()
+        assert warm_hit_rate.native_value == 62.5
+        assert requests_served.native_value == 7
+        assert cli_version.native_value is None
+
+        # Reject bools, non-matching numeric types, empty strings, and non-strings.
+        for bad_bool in (True, False):
+            state.body = {
+                "status": "ok",
+                "warm_hit_rate": bad_bool,
+                "requests_served": bad_bool,
+                "cli_version": "",
+            }
+            await coordinator.async_refresh()
+            assert warm_hit_rate.native_value is None
+            assert requests_served.native_value is None
+            assert cli_version.native_value is None
+
+        state.body = {
+            "status": "ok",
+            "warm_hit_rate": "50.0",
+            "requests_served": 7.0,
+            "cli_version": 123,
+        }
+        await coordinator.async_refresh()
+        assert warm_hit_rate.native_value is None
+        assert requests_served.native_value is None
+        assert cli_version.native_value is None
+
+        # Reject non-finite floats directly on coordinator data.
+        for non_finite in (float("inf"), float("-inf"), float("nan")):
+            coordinator.data = {"status": "ok", "warm_hit_rate": non_finite}
+            coordinator.last_update_success = True
+            assert warm_hit_rate.native_value is None
+
+        # Poll failure marks coordinator sensors unavailable and clears native_value.
+        state.body = {
+            "status": "ok",
+            "warm_hit_rate": 80.0,
+            "requests_served": 15,
+            "cli_version": "2.0.0",
+        }
+        await coordinator.async_refresh()
+        assert warm_hit_rate.available is True
+        assert requests_served.available is True
+        assert cli_version.available is True
+
+        state.status = 503
+        await coordinator.async_refresh()
+        for sensor in (warm_hit_rate, requests_served, cli_version):
+            assert sensor.available is False
+            assert sensor.native_value is None
+    finally:
+        await client.close()
+        _teardown_modules(monkeypatch, modules)
+
+
+async def test_cli_update_available_binary_sensor(
+    health_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, _port, state = health_server
+    modules = [
+        "custom_components.ha_agy_bridge.coordinator",
+        "custom_components.ha_agy_bridge.binary_sensor",
+    ]
+    loaded, refs = _import_fresh(monkeypatch, modules)
+    coord_mod = loaded[modules[0]]
+    bs_mod = loaded[modules[1]]
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN, timeout=2.0)
+    try:
+        hass = _FakeHass()
+        entry = _FakeEntry()
+        coordinator = coord_mod.AgyBridgeHealthCoordinator(hass, client)
+        hass.data[DOMAIN] = {entry.entry_id: coordinator}
+
+        added: list[Any] = []
+        await bs_mod.async_setup_entry(hass, entry, added.extend)
+        cli_update = next(
+            ent for ent in added if ent._attr_translation_key == "cli_update_available"
+        )
+
+        assert cli_update._attr_has_entity_name is True
+        assert cli_update._attr_device_class == refs["BinarySensorDeviceClass"].UPDATE
+        assert cli_update._attr_entity_category == refs["EntityCategory"].DIAGNOSTIC
+        assert cli_update.is_on is False
+        assert cli_update.extra_state_attributes == {
+            "installed_version": None,
+            "latest_version": None,
+        }
+
+        state.body = {
+            "status": "ok",
+            "authenticated": True,
+            "ready_slots": 1,
+            "cli_update_available": True,
+            "cli_version": " 1.2.3 ",
+            "cli_latest_version": " 1.3.0 ",
+        }
+        await coordinator.async_refresh()
+        assert cli_update.available is True
+        assert cli_update.is_on is True
+        assert cli_update.extra_state_attributes == {
+            "installed_version": "1.2.3",
+            "latest_version": "1.3.0",
+        }
+
+        # Non-boolean truthy values must not trigger update available; blank versions normalize to None.
+        state.body = {
+            "status": "ok",
+            "cli_update_available": "true",
+            "cli_version": "   ",
+            "cli_latest_version": 123,
+        }
+        await coordinator.async_refresh()
+        assert cli_update.is_on is False
+        assert cli_update.extra_state_attributes == {
+            "installed_version": None,
+            "latest_version": None,
+        }
+
+        state.body = {
+            "status": "ok",
+            "cli_update_available": True,
+            "cli_version": "1.2.3",
+            "cli_latest_version": "1.3.0",
+        }
+        await coordinator.async_refresh()
+        assert cli_update.is_on is True
+
+        state.status = 503
+        await coordinator.async_refresh()
+        assert cli_update.available is True
+        assert cli_update.is_on is False
+        assert cli_update.extra_state_attributes == {
+            "installed_version": None,
+            "latest_version": None,
+        }
+    finally:
+        await client.close()
+        _teardown_modules(monkeypatch, modules)

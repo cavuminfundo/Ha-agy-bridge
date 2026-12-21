@@ -570,3 +570,40 @@ def test_load_settings_attachment_limits_defaults_and_env_override(tmp_path: Pat
     assert overridden.max_attachments_per_request == 2
     assert overridden.max_attachment_bytes == 1048576
     assert overridden.max_total_attachment_bytes == 2097152
+
+
+async def test_status_metrics_zero_and_mixed_hits(tmp_path: Path) -> None:
+    log_path = tmp_path / "spawns.jsonl"
+    agy_bin = _write_fake_agy(tmp_path / "agy", log_path, tmp_path / "child.pid")
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=1)
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        initial = pool.status()
+        assert initial["warm_hits"] == 0
+        assert initial["on_demand_spawns"] == 0
+        assert initial["requests_served"] == 0
+        assert initial["warm_hit_rate"] is None
+
+        async for _ in pool.acquire_and_run("gemini-helium-low", "warm-1"):
+            pass
+        async for _ in pool.acquire_and_run("claude-sonnet:4.5", "cold-1"):
+            pass
+
+        mixed = pool.status()
+        assert mixed["warm_hits"] == 1
+        assert mixed["on_demand_spawns"] == 1
+        assert mixed["requests_served"] == 2
+        assert mixed["warm_hit_rate"] == 50.0
+
+        await _wait_for(lambda: pool.status()["ready_slots"] == 1)
+        async for _ in pool.acquire_and_run("gemini-helium-low", "warm-2"):
+            pass
+
+        after_third = pool.status()
+        assert after_third["warm_hits"] == 2
+        assert after_third["on_demand_spawns"] == 1
+        assert after_third["requests_served"] == 3
+        assert after_third["warm_hit_rate"] == 66.7
+    finally:
+        await pool.pause_and_stop(timeout=2.0)

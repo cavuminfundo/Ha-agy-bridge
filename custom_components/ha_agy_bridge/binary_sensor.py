@@ -25,6 +25,7 @@ async def async_setup_entry(
         [
             AgyBridgeConnectedBinarySensor(entry, coordinator),
             AgyBridgeAuthenticatedBinarySensor(entry, coordinator),
+            AgyBridgeCliUpdateAvailableBinarySensor(entry, coordinator),
         ]
     )
 
@@ -95,3 +96,41 @@ class AgyBridgeAuthenticatedBinarySensor(_AgyBridgeHealthBinarySensor):
             and isinstance(data, dict)
             and data.get("authenticated") is True
         )
+
+
+class AgyBridgeCliUpdateAvailableBinarySensor(_AgyBridgeHealthBinarySensor):
+    _attr_translation_key = "cli_update_available"
+    _attr_device_class = BinarySensorDeviceClass.UPDATE
+
+    def __init__(
+        self,
+        entry: ConfigEntry,
+        coordinator: AgyBridgeHealthCoordinator,
+    ) -> None:
+        super().__init__(entry, coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_cli_update_available"
+
+    @property
+    def is_on(self) -> bool:
+        data = self.coordinator.data
+        return bool(
+            self.coordinator.last_update_success
+            and isinstance(data, dict)
+            and data.get("cli_update_available") is True
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        data = self.coordinator.data
+        if not self.coordinator.last_update_success or not isinstance(data, dict):
+            return {"installed_version": None, "latest_version": None}
+        installed = data.get("cli_version")
+        latest = data.get("cli_latest_version")
+        return {
+            "installed_version": (
+                installed.strip() if isinstance(installed, str) and installed.strip() else None
+            ),
+            "latest_version": (
+                latest.strip() if isinstance(latest, str) and latest.strip() else None
+            ),
+        }

@@ -55,6 +55,9 @@
       },
       "authenticated": {
         "name": "Autenticato"
+      },
+      "cli_update_available": {
+        "name": "Aggiornamento CLI disponibile"
       }
     },
     "sensor": {
@@ -63,6 +66,15 @@
       },
       "active_model": {
         "name": "Modello attivo"
+      },
+      "warm_hit_rate": {
+        "name": "Percentuale warm hit"
+      },
+      "requests_served": {
+        "name": "Richieste servite"
+      },
+      "cli_version": {
+        "name": "Versione CLI"
       }
     }
   }

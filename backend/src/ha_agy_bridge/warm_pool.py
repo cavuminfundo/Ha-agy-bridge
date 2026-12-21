@@ -262,6 +262,7 @@ class WarmPool:
 
     def status(self) -> dict[str, Any]:
         self._prune_dead_ready_sync()
+        total = self._warm_hits + self._on_demand_spawns
         return {
             "state": self._state.value,
             "default_model": self._settings.default_model,
@@ -270,6 +271,8 @@ class WarmPool:
             "in_flight": self._in_flight,
             "warm_hits": self._warm_hits,
             "on_demand_spawns": self._on_demand_spawns,
+            "requests_served": total,
+            "warm_hit_rate": round((self._warm_hits / total) * 100.0, 1) if total > 0 else None,
             "max_concurrent_requests": self._settings.max_concurrent_requests,
         }
 
