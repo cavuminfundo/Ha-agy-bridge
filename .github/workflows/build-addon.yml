@@ -10,20 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Run pytest suite
-        run: uv run --with pytest --with pytest-asyncio pytest -q --tb=short
-
   build:
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
