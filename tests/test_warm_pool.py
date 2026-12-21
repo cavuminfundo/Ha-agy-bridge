@@ -418,3 +418,155 @@ async def test_nested_result_rate_limit_raises_error(tmp_path: Path) -> None:
                 pass
     finally:
         await pool.pause_and_stop(timeout=2.0)
+
+
+def _write_attachment_fake_agy(path: Path, cwd_log_path: Path, *, rate_limit: bool = False) -> Path:
+    script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json
+        import os
+        import stat
+        import sys
+
+        CWD_LOG = {str(cwd_log_path)!r}
+        RATE_LIMIT = {rate_limit!r}
+
+        sys.stdout.write(json.dumps({{"event": "init", "conversation_id": "att"}}) + "\\n")
+        sys.stdout.flush()
+
+        for raw in sys.stdin:
+            if not raw.strip():
+                continue
+            with open(CWD_LOG, "w", encoding="utf-8") as fh:
+                fh.write(os.getcwd())
+            att_dir = os.path.join(os.getcwd(), "attachments")
+            att_file = os.path.join(att_dir, "img_01.png")
+            info = {{"exists": os.path.exists(att_file)}}
+            if info["exists"]:
+                info["dir_mode"] = oct(stat.S_IMODE(os.stat(att_dir).st_mode))
+                info["file_mode"] = oct(stat.S_IMODE(os.stat(att_file).st_mode))
+                with open(att_file, "rb") as fh:
+                    info["hex"] = fh.read().hex()
+            if RATE_LIMIT:
+                sys.stdout.write(json.dumps({{"event": "result", "status": "error", "error": "429 RESOURCE_EXHAUSTED"}}) + "\\n")
+                sys.stdout.flush()
+                break
+            text = json.dumps(info)
+            sys.stdout.write(json.dumps({{
+                "event": "step_update",
+                "step_update": {{"step_type": "agent_response", "text_delta": text}},
+            }}) + "\\n")
+            sys.stdout.write(json.dumps({{"event": "result", "status": "completed", "response": text}}) + "\\n")
+            sys.stdout.flush()
+            break
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+async def test_warm_pool_writes_attachments_with_strict_modes_and_cleans_slot(tmp_path: Path) -> None:
+    from ha_agy_bridge.tool_adapter import ImageAttachment
+
+    cwd_log = tmp_path / "slot_cwd.txt"
+    agy_bin = _write_attachment_fake_agy(tmp_path / "agy_att", cwd_log)
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=1)
+    pool = WarmPool(settings)
+    await pool.start()
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"real-image-bytes"
+    try:
+        events = [
+            e
+            async for e in pool.acquire_and_run(
+                "gemini-helium-low",
+                "inspect image",
+                attachments=[ImageAttachment(filename="img_01.png", mime_type="image/png", data=png_bytes)],
+            )
+        ]
+        result = [e for e in events if e.kind == "result"][0]
+        info = json.loads(result.text)
+        assert info["exists"] is True
+        assert info["dir_mode"] == "0o700"
+        assert info["file_mode"] == "0o600"
+        assert bytes.fromhex(info["hex"]) == png_bytes
+
+        slot_dir = Path(cwd_log.read_text(encoding="utf-8"))
+        assert not slot_dir.exists()
+    finally:
+        await pool.pause_and_stop(timeout=2.0)
+
+
+async def test_warm_pool_cleans_attachments_slot_on_rate_limit(tmp_path: Path) -> None:
+    from ha_agy_bridge.tool_adapter import ImageAttachment
+
+    cwd_log = tmp_path / "slot_cwd_rl.txt"
+    agy_bin = _write_attachment_fake_agy(tmp_path / "agy_att_rl", cwd_log, rate_limit=True)
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=0)
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        with pytest.raises(AgyRateLimitError):
+            async for _ in pool.acquire_and_run(
+                "gemini-helium-low",
+                "inspect image",
+                attachments=[ImageAttachment(filename="img_01.png", mime_type="image/png", data=b"\x89PNG\r\n\x1a\nx")],
+            ):
+                pass
+        slot_dir = Path(cwd_log.read_text(encoding="utf-8"))
+        assert not slot_dir.exists()
+        assert list(settings.slots_dir.iterdir()) == []
+    finally:
+        await pool.pause_and_stop(timeout=2.0)
+
+
+@pytest.mark.parametrize("bad_name", ["../escape.png", "..\\escape.png", "sub/img.png", ""])
+async def test_warm_pool_blocks_path_traversal_attachment_and_cleans_slot(
+    tmp_path: Path,
+    bad_name: str,
+) -> None:
+    from ha_agy_bridge.tool_adapter import ImageAttachment
+    from ha_agy_bridge.warm_pool import AgyProcessError
+
+    cwd_log = tmp_path / "slot_cwd_bad.txt"
+    agy_bin = _write_attachment_fake_agy(tmp_path / "agy_att_bad", cwd_log)
+    settings = _make_settings(tmp_path, agy_bin, warm_pool_size=0)
+    pool = WarmPool(settings)
+    await pool.start()
+    try:
+        with pytest.raises(AgyProcessError):
+            async for _ in pool.acquire_and_run(
+                "gemini-helium-low",
+                "bad attachment",
+                attachments=[ImageAttachment(filename=bad_name, mime_type="image/png", data=b"\x89PNG\r\n\x1a\nx")],
+            ):
+                pass
+        assert not (settings.slots_dir / "escape.png").exists()
+        assert list(settings.slots_dir.iterdir()) == []
+        assert not cwd_log.exists()
+    finally:
+        await pool.pause_and_stop(timeout=2.0)
+
+
+def test_load_settings_attachment_limits_defaults_and_env_override(tmp_path: Path) -> None:
+    options = tmp_path / "options.json"
+    options.write_text("{}", encoding="utf-8")
+    data_dir = tmp_path / "runtime_defaults"
+    defaults = load_settings(options_path=options, env={"DATA_DIR": str(data_dir)})
+    assert defaults.max_attachments_per_request == 4
+    assert defaults.max_attachment_bytes == 5 * 1024 * 1024
+    assert defaults.max_total_attachment_bytes == 12 * 1024 * 1024
+
+    overridden = load_settings(
+        options_path=options,
+        env={
+            "DATA_DIR": str(tmp_path / "runtime_env"),
+            "AGY_MAX_ATTACHMENTS_PER_REQUEST": "2",
+            "AGY_MAX_ATTACHMENT_BYTES": "1048576",
+            "AGY_MAX_TOTAL_ATTACHMENT_BYTES": "2097152",
+        },
+    )
+    assert overridden.max_attachments_per_request == 2
+    assert overridden.max_attachment_bytes == 1048576
+    assert overridden.max_total_attachment_bytes == 2097152

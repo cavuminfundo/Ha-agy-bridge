@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 import contextlib
 import json
 import logging
@@ -17,6 +17,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import ulid
 
+from .attachments import AttachmentError, async_prepare_chat_log_user_contents
 from .client import (
     AgyAuthError,
     AgyBridgeClient,
@@ -151,6 +152,44 @@ def _chat_log_to_openai_messages(content: Iterable[Any]) -> list[dict[str, Any]]
                     "content": serialized,
                 }
             )
+    return messages
+
+
+async def _async_chat_log_to_openai_messages(
+    hass: Any | None,
+    content: Iterable[Any],
+    *,
+    attachment_cache: dict[tuple[str, str], tuple[str, int]] | None = None,
+) -> list[dict[str, Any]]:
+    items = list(content)
+    user_entries: list[tuple[int, str, Sequence[Any]]] = []
+    for idx, item in enumerate(items):
+        if getattr(item, "role", None) == "user":
+            text = getattr(item, "content", None)
+            cleaned_text = text if isinstance(text, str) else ""
+            attachments = list(getattr(item, "attachments", None) or [])
+            if cleaned_text.strip() or attachments:
+                user_entries.append((idx, cleaned_text, attachments))
+
+    prepared_users = await async_prepare_chat_log_user_contents(
+        hass,
+        user_entries,
+        cache=attachment_cache,
+    )
+
+    messages: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        role = getattr(item, "role", None)
+        if role == "user":
+            if idx in prepared_users:
+                user_content = prepared_users[idx]
+                if (isinstance(user_content, str) and user_content.strip()) or (
+                    isinstance(user_content, list) and user_content
+                ):
+                    messages.append({"role": "user", "content": user_content})
+        elif role in ("system", "assistant", "tool_result"):
+            # Reuse the sync formatter so ToolResultContent.result preference stays single-sourced.
+            messages.extend(_chat_log_to_openai_messages([item]))
     return messages
 
 
@@ -374,9 +413,12 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
 
     @property
     def supported_features(self) -> conversation.ConversationEntityFeature:
+        features = conversation.ConversationEntityFeature(0)
         if _resolve_llm_hass_api(self._entry.options):
-            return conversation.ConversationEntityFeature.CONTROL
-        return conversation.ConversationEntityFeature(0)
+            features |= conversation.ConversationEntityFeature.CONTROL
+        return features | getattr(
+            conversation.ConversationEntityFeature, "SUPPORT_ATTACHMENTS", 0
+        )
 
     async def _async_handle_message(
         self,
@@ -408,8 +450,17 @@ class AgyBridgeConversationEntity(conversation.ConversationEntity):
                 for tool in chat_log.llm_api.tools
             ]
 
+        hass = getattr(self, "hass", None)
+        attachment_cache: dict[tuple[str, str], tuple[str, int]] = {}
         for _ in range(MAX_TOOL_ITERATIONS):
-            messages = _chat_log_to_openai_messages(chat_log.content)
+            try:
+                messages = await _async_chat_log_to_openai_messages(
+                    hass,
+                    chat_log.content,
+                    attachment_cache=attachment_cache,
+                )
+            except AttachmentError as exc:
+                raise HomeAssistantError(f"Invalid attachment: {exc}") from exc
             try:
                 async with contextlib.aclosing(
                     client.chat_completions_stream(

@@ -652,10 +652,12 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
             name: str,
             instructions: str | None = "",
             structure: Any = None,
+            attachments: Any = None,
         ) -> None:
             self.name = name
             self.instructions = instructions
             self.structure = structure
+            self.attachments = attachments
 
     class _GenDataTaskResult:
         def __init__(self, conversation_id: str, data: Any) -> None:
@@ -723,8 +725,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, type[Except
     class _UserContent:
         role = "user"
 
-        def __init__(self, content: str) -> None:
+        def __init__(self, content: str, attachments: Any = None) -> None:
             self.content = content
+            self.attachments = attachments
 
     class _AssistantContentDeltaDict(dict):
         pass
@@ -2310,4 +2313,503 @@ def test_chat_log_tool_result_prefers_result_attribute(monkeypatch: pytest.Monke
             },
         ]
     finally:
+        _cleanup_ha_module(monkeypatch, module_name, had_module)
+
+
+def _decode_data_uri(uri: str) -> tuple[str, bytes]:
+    import base64
+
+    assert uri.startswith("data:")
+    header, b64_payload = uri.split(",", 1)
+    assert header.endswith(";base64")
+    mime_type = header[len("data:") : -len(";base64")]
+    return mime_type, base64.b64decode(b64_payload)
+
+
+class _FakeAttachment:
+    def __init__(self, path: Path, mime_type: str) -> None:
+        self.path = path
+        self.mime_type = mime_type
+
+
+class _ExecutorHass:
+    def __init__(self) -> None:
+        self.executor_calls = 0
+
+    async def async_add_executor_job(self, func: Any, *args: Any) -> Any:
+        self.executor_calls += 1
+        return func(*args)
+
+
+_SAMPLE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+_SAMPLE_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+_SAMPLE_GIF = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+_SAMPLE_WEBP = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00"
+
+
+async def test_attachments_executor_job_image_only_and_formats(tmp_path: Path) -> None:
+    from custom_components.ha_agy_bridge.attachments import async_build_user_content
+
+    hass = _ExecutorHass()
+    jpg_path = tmp_path / "cam.jpg"
+    png_path = tmp_path / "cam.png"
+    gif_path = tmp_path / "cam.gif"
+    webp_path = tmp_path / "cam.webp"
+    jpg_path.write_bytes(_SAMPLE_JPEG)
+    png_path.write_bytes(_SAMPLE_PNG)
+    gif_path.write_bytes(_SAMPLE_GIF)
+    webp_path.write_bytes(_SAMPLE_WEBP)
+
+    content = await async_build_user_content(
+        hass,
+        "",
+        [
+            _FakeAttachment(jpg_path, "IMAGE/JPG; charset=binary"),
+            _FakeAttachment(png_path, "image/png"),
+            _FakeAttachment(gif_path, "image/gif"),
+            _FakeAttachment(webp_path, "image/webp"),
+        ],
+    )
+    assert hass.executor_calls == 4
+    assert isinstance(content, list)
+    assert len(content) == 4
+    assert all(part["type"] == "image_url" for part in content)
+    decoded = [_decode_data_uri(part["image_url"]["url"]) for part in content]
+    assert decoded == [
+        ("image/jpeg", _SAMPLE_JPEG),
+        ("image/png", _SAMPLE_PNG),
+        ("image/gif", _SAMPLE_GIF),
+        ("image/webp", _SAMPLE_WEBP),
+    ]
+
+    plain = await async_build_user_content(hass, "solo testo", None)
+    assert plain == "solo testo"
+    assert hass.executor_calls == 4
+
+
+async def test_attachments_validation_rejects_invalid_inputs(tmp_path: Path) -> None:
+    import os
+    from custom_components.ha_agy_bridge.attachments import (
+        AttachmentError,
+        MAX_ATTACHMENTS_PER_REQUEST,
+        async_build_user_content,
+    )
+
+    hass = _ExecutorHass()
+    jpg_path = tmp_path / "ok.jpg"
+    png_path = tmp_path / "ok.png"
+    corrupt_path = tmp_path / "corrupt.jpg"
+    empty_path = tmp_path / "empty.jpg"
+    oversized_path = tmp_path / "big.jpg"
+    fifo_path = tmp_path / "pipe.jpg"
+
+    jpg_path.write_bytes(_SAMPLE_JPEG)
+    png_path.write_bytes(_SAMPLE_PNG)
+    corrupt_path.write_bytes(b"not-a-jpeg-header")
+    empty_path.write_bytes(b"")
+    oversized_path.write_bytes(_SAMPLE_JPEG + b"\x00" * 64)
+    os.mkfifo(fifo_path)
+
+    # Unsupported MIME
+    with pytest.raises(AttachmentError, match="MIME"):
+        await async_build_user_content(hass, "x", [_FakeAttachment(jpg_path, "application/pdf")])
+
+    # Corrupt magic bytes
+    with pytest.raises(AttachmentError, match="MIME|magic|match"):
+        await async_build_user_content(hass, "x", [_FakeAttachment(corrupt_path, "image/jpeg")])
+
+    # MIME / magic mismatch
+    with pytest.raises(AttachmentError, match="MIME|magic|match"):
+        await async_build_user_content(hass, "x", [_FakeAttachment(png_path, "image/jpeg")])
+
+    # Empty file
+    with pytest.raises(AttachmentError, match="empty"):
+        await async_build_user_content(hass, "x", [_FakeAttachment(empty_path, "image/jpeg")])
+
+    # Non-regular FIFO file must fail fast without blocking
+    with pytest.raises(AttachmentError, match="regular file"):
+        await async_build_user_content(hass, "x", [_FakeAttachment(fifo_path, "image/jpeg")])
+
+    # Oversized single attachment
+    with pytest.raises(AttachmentError, match="exceeds"):
+        await async_build_user_content(
+            hass,
+            "x",
+            [_FakeAttachment(oversized_path, "image/jpeg")],
+            max_attachment_bytes=len(_SAMPLE_JPEG) + 10,
+        )
+
+    # More than MAX_ATTACHMENTS_PER_REQUEST
+    with pytest.raises(AttachmentError, match="Too many|maximum|exceeds|attachments"):
+        await async_build_user_content(
+            hass,
+            "x",
+            [_FakeAttachment(jpg_path, "image/jpeg")] * (MAX_ATTACHMENTS_PER_REQUEST + 1),
+        )
+
+    # Total bytes budget exceeded across valid individual images
+    with pytest.raises(AttachmentError, match="total|exceeds"):
+        await async_build_user_content(
+            hass,
+            "x",
+            [_FakeAttachment(jpg_path, "image/jpeg"), _FakeAttachment(jpg_path, "image/jpeg")],
+            max_total_bytes=len(_SAMPLE_JPEG) + 5,
+        )
+
+
+async def test_attachments_cache_and_multi_turn_budget_priority(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    from custom_components.ha_agy_bridge.attachments import (
+        AttachmentError,
+        UNAVAILABLE_ATTACHMENT_PLACEHOLDER,
+        async_build_user_content,
+        async_prepare_chat_log_user_contents,
+    )
+
+    hass = _ExecutorHass()
+    cache: dict[tuple[str, str], tuple[str, int]] = {}
+    old_img = tmp_path / "old.png"
+    new_img = tmp_path / "new.jpg"
+    missing_img = tmp_path / "gone.jpg"
+    old_img.write_bytes(_SAMPLE_PNG)
+    new_img.write_bytes(_SAMPLE_JPEG)
+
+    await async_build_user_content(hass, "first", [_FakeAttachment(new_img, "image/jpeg")], cache=cache)
+    await async_build_user_content(hass, "second", [_FakeAttachment(new_img, "image/jpeg")], cache=cache)
+    assert hass.executor_calls == 1
+
+    # Cache must still enforce total byte budget
+    with pytest.raises(AttachmentError, match="total|exceeds"):
+        await async_build_user_content(
+            hass,
+            "budget",
+            [_FakeAttachment(new_img, "image/jpeg"), _FakeAttachment(new_img, "image/jpeg")],
+            cache=cache,
+            max_total_bytes=len(_SAMPLE_JPEG) + 1,
+        )
+
+    with caplog.at_level(logging.WARNING):
+        prepared = await async_prepare_chat_log_user_contents(
+            hass,
+            [
+                (0, "", [_FakeAttachment(missing_img, "image/jpeg")]),
+                (1, "vecchia", [_FakeAttachment(old_img, "image/png")]),
+                (2, "attuale", [_FakeAttachment(new_img, "image/jpeg")]),
+            ],
+            cache=cache,
+            max_total_bytes=len(_SAMPLE_JPEG) + 5,
+        )
+
+    # Latest turn keeps its image and hits cache (no extra read for new_img)
+    assert isinstance(prepared[2], list)
+    assert prepared[2][0] == {"type": "text", "text": "attuale"}
+    assert _decode_data_uri(prepared[2][1]["image_url"]["url"]) == ("image/jpeg", _SAMPLE_JPEG)
+
+    # Historical turns degrade gracefully with warning + placeholder
+    assert prepared[0] == UNAVAILABLE_ATTACHMENT_PLACEHOLDER
+    assert prepared[1] == f"vecchia\n{UNAVAILABLE_ATTACHMENT_PLACEHOLDER}"
+    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+async def test_ai_task_vision_supported_features_jpeg_structure_fallback_and_errors(
+    bridge_server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib
+    import sys
+    import custom_components.ha_agy_bridge.ai_task as ai_task_mod
+
+    _, ha_error_cls = _install_ha_stubs(monkeypatch)
+    ha_ai_task = sys.modules["homeassistant.components.ai_task"]
+    monkeypatch.setattr(ha_ai_task.AITaskEntityFeature, "SUPPORT_ATTACHMENTS", 2, raising=False)
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    jpg_path = tmp_path / "snapshot.jpg"
+    jpg_path.write_bytes(_SAMPLE_JPEG)
+    missing_path = tmp_path / "missing.jpg"
+    att_ok = _FakeAttachment(jpg_path, "image/jpeg")
+    att_missing = _FakeAttachment(missing_path, "image/jpeg")
+
+    class _Entry:
+        entry_id = "entry-vision-task"
+        title = "Antigravity Bridge"
+        options = {"model": DEFAULT_MODEL}
+        runtime_data = client
+
+    def _schema(data: Any) -> dict[str, Any]:
+        assert isinstance(data, dict) and isinstance(data.get("detected"), bool)
+        return {"detected": data["detected"]}
+
+    try:
+        reloaded = importlib.reload(ai_task_mod)
+        entity = reloaded.AgyBridgeAITaskEntity(_Entry())
+        entity.hass = _ExecutorHass()
+        assert entity._attr_supported_features & ha_ai_task.AITaskEntityFeature.GENERATE_DATA
+        assert entity._attr_supported_features & ha_ai_task.AITaskEntityFeature.SUPPORT_ATTACHMENTS
+
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+
+        # Real JPEG snapshot in chat_log + structured JSON output
+        state.next_status = 200
+        state.next_body = {"choices": [{"message": {"content": '{"detected": true}'}}]}
+        vision_log = _make_fake_chat_log(
+            content=[ha_conv.UserContent(content="Vedi qualcuno?", attachments=[att_ok])]
+        )
+        res = await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="cam", instructions="fallback", structure=_schema),
+            vision_log,
+        )
+        assert res.data == {"detected": True}
+        sent_messages = state.requests[-1]["body"]["messages"]
+        user_msg = next(m for m in sent_messages if m["role"] == "user")
+        assert isinstance(user_msg["content"], list)
+        assert user_msg["content"][0] == {"type": "text", "text": "Vedi qualcuno?"}
+        assert _decode_data_uri(user_msg["content"][1]["image_url"]["url"]) == (
+            "image/jpeg",
+            _SAMPLE_JPEG,
+        )
+        assert any(m["role"] == "system" and "ONLY a valid JSON object" in m["content"] for m in sent_messages)
+
+        # Fallback task.attachments attaches to text-only chat_log user message
+        state.next_status = 200
+        state.next_body = {"choices": [{"message": {"content": "Un gatto."}}]}
+        text_only_log = _make_fake_chat_log(content=[ha_conv.UserContent(content="Chi è?")])
+        res_fb = await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="fb", instructions="x", structure=None, attachments=[att_ok]),
+            text_only_log,
+        )
+        assert res_fb.data == "Un gatto."
+        fb_user = next(m for m in state.requests[-1]["body"]["messages"] if m["role"] == "user")
+        assert len([p for p in fb_user["content"] if p["type"] == "image_url"]) == 1
+
+        # When chat_log already has attachments, task.attachments must NOT duplicate them
+        state.next_status = 200
+        state.next_body = {"choices": [{"message": {"content": "Nessun duplicato."}}]}
+        dup_log = _make_fake_chat_log(
+            content=[ha_conv.UserContent(content="Analizza", attachments=[att_ok])]
+        )
+        await entity._async_generate_data(
+            ha_ai_task.GenDataTask(name="nodup", instructions="x", structure=None, attachments=[att_ok]),
+            dup_log,
+        )
+        nodup_user = next(m for m in state.requests[-1]["body"]["messages"] if m["role"] == "user")
+        assert len([p for p in nodup_user["content"] if p["type"] == "image_url"]) == 1
+
+        # Fallback task.attachments creates a user message when chat_log has no user turn
+        state.next_status = 200
+        state.next_body = {"choices": [{"message": {"content": "Creato."}}]}
+        sys_only_log = _make_fake_chat_log(content=[ha_conv.SystemContent(content="Sistema")])
+        await entity._async_generate_data(
+            ha_ai_task.GenDataTask(
+                name="sysonly", instructions="Descrivi", structure=None, attachments=[att_ok]
+            ),
+            sys_only_log,
+        )
+        sys_msgs = state.requests[-1]["body"]["messages"]
+        assert sys_msgs[0] == {"role": "system", "content": "Sistema"}
+        assert sys_msgs[1]["role"] == "user"
+        assert sys_msgs[1]["content"][0] == {"type": "text", "text": "Descrivi"}
+        assert len(sys_msgs[1]["content"]) == 2
+
+        # Missing attachment -> HomeAssistantError and 0 extra HTTP requests
+        reqs_before = len(state.requests)
+        bad_log = _make_fake_chat_log(
+            content=[ha_conv.UserContent(content="Foto", attachments=[att_missing])]
+        )
+        with pytest.raises(ha_error_cls, match="Invalid attachment"):
+            await entity._async_generate_data(
+                ha_ai_task.GenDataTask(name="bad", instructions="x", structure=None),
+                bad_log,
+            )
+        assert len(state.requests) == reqs_before
+    finally:
+        await client.close()
+        monkeypatch.undo()
+        importlib.reload(ai_task_mod)
+
+
+async def test_conversation_vision_features_cache_tool_loop_and_history(
+    bridge_server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import sys
+    from custom_components.ha_agy_bridge.attachments import UNAVAILABLE_ATTACHMENT_PLACEHOLDER
+
+    base_url, state = bridge_server
+    client = AgyBridgeClient(base_url, _EXPECTED_TOKEN)
+    module_name = "custom_components.ha_agy_bridge.conversation"
+    conv_mod, ha_error_cls, had_module = _import_with_ha_stubs(monkeypatch, module_name)
+    try:
+        ha_conv = sys.modules["homeassistant.components.conversation"]
+        ha_llm = sys.modules["homeassistant.helpers.llm"]
+        monkeypatch.setattr(ha_conv.ConversationEntityFeature, "SUPPORT_ATTACHMENTS", 2, raising=False)
+
+        png_path = tmp_path / "door.png"
+        png_path.write_bytes(_SAMPLE_PNG)
+        gone_path = tmp_path / "deleted.jpg"
+        png_att = _FakeAttachment(png_path, "image/png")
+        gone_att = _FakeAttachment(gone_path, "image/jpeg")
+
+        class _FakeAPI:
+            tools = [ha_llm.Tool(name="HassTurnOn", description="On", parameters={})]
+
+            async def async_call_tool(self, tool_input: Any) -> dict[str, Any]:
+                return {"ok": True}
+
+        class _EntryTools:
+            entry_id = "entry-conv-vision-tools"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: ["assist"]}
+            runtime_data = client
+
+        class _EntryChatOnly:
+            entry_id = "entry-conv-vision-chat"
+            title = "Antigravity Bridge"
+            options = {CONF_MODEL: DEFAULT_MODEL, CONF_LLM_HASS_API: []}
+            runtime_data = client
+
+        entity = conv_mod.AgyBridgeConversationEntity(_EntryTools())
+        chat_only_entity = conv_mod.AgyBridgeConversationEntity(_EntryChatOnly())
+        hass = _ExecutorHass()
+        entity.hass = hass
+        chat_only_entity.hass = hass
+
+        assert entity.supported_features & ha_conv.ConversationEntityFeature.CONTROL
+        assert entity.supported_features & ha_conv.ConversationEntityFeature.SUPPORT_ATTACHMENTS
+        assert not (chat_only_entity.supported_features & ha_conv.ConversationEntityFeature.CONTROL)
+        assert chat_only_entity.supported_features & ha_conv.ConversationEntityFeature.SUPPORT_ATTACHMENTS
+
+        # Attachment + 2-step tool-calling loop reads disk only once via cache
+        state.response_queue.extend(
+            [
+                (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-vis-1",
+                                            "type": "function",
+                                            "function": {"name": "HassTurnOn", "arguments": "{}"},
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {"role": "assistant", "content": "Porta illuminata."},
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        chat_log = ha_conv.ChatLog(
+            conversation_id="conv-vis-tool",
+            content=[ha_conv.UserContent(content="Accendi se buio", attachments=[png_att])],
+            available_llm_api=_FakeAPI(),
+        )
+        result = await entity._async_handle_message(
+            ha_conv.ConversationInput(text="Accendi se buio", conversation_id="conv-vis-tool"),
+            chat_log,
+        )
+        assert result.response.speech["plain"]["speech"] == "Porta illuminata."
+        assert len(state.requests) == 2
+        assert hass.executor_calls == 1
+        for req in state.requests:
+            user_msg = next(m for m in req["body"]["messages"] if m["role"] == "user")
+            assert _decode_data_uri(user_msg["content"][1]["image_url"]["url"]) == (
+                "image/png",
+                _SAMPLE_PNG,
+            )
+
+        # Image-only user message (content="")
+        state.response_queue.append(
+            (200, {"choices": [{"message": {"role": "assistant", "content": "Vedo un PNG."}}]})
+        )
+        img_only_log = ha_conv.ChatLog(
+            conversation_id="conv-vis-img-only",
+            content=[ha_conv.UserContent(content="", attachments=[png_att])],
+        )
+        res_img_only = await chat_only_entity._async_handle_message(
+            ha_conv.ConversationInput(text="", conversation_id="conv-vis-img-only"),
+            img_only_log,
+        )
+        assert res_img_only.response.speech["plain"]["speech"] == "Vedo un PNG."
+        img_only_msg = next(m for m in state.requests[-1]["body"]["messages"] if m["role"] == "user")
+        assert len(img_only_msg["content"]) == 1
+        assert img_only_msg["content"][0]["type"] == "image_url"
+
+        # Historical deleted attachment -> warning + placeholder, conversation succeeds
+        state.response_queue.append(
+            (200, {"choices": [{"message": {"role": "assistant", "content": "Tutto ok."}}]})
+        )
+        hist_log = ha_conv.ChatLog(
+            conversation_id="conv-vis-hist",
+            content=[
+                ha_conv.UserContent(content="Foto vecchia", attachments=[gone_att]),
+                ha_conv.AssistantContent(agent_id="conversation.antigravity_bridge", content="Ricevuta."),
+                ha_conv.UserContent(content="Che colore era?"),
+            ],
+        )
+        with caplog.at_level(logging.WARNING):
+            res_hist = await chat_only_entity._async_handle_message(
+                ha_conv.ConversationInput(text="Che colore era?", conversation_id="conv-vis-hist"),
+                hist_log,
+            )
+        assert res_hist.response.speech["plain"]["speech"] == "Tutto ok."
+        hist_msgs = state.requests[-1]["body"]["messages"]
+        first_user = next(m for m in hist_msgs if m["role"] == "user")
+        assert first_user["content"] == f"Foto vecchia\n{UNAVAILABLE_ATTACHMENT_PLACEHOLDER}"
+        assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+        # Current turn missing file -> HomeAssistantError and 0 extra HTTP requests
+        reqs_before = len(state.requests)
+        cur_bad_log = ha_conv.ChatLog(
+            conversation_id="conv-vis-bad",
+            content=[ha_conv.UserContent(content="Guarda qui", attachments=[gone_att])],
+        )
+        with pytest.raises(ha_error_cls, match="Invalid attachment"):
+            await chat_only_entity._async_handle_message(
+                ha_conv.ConversationInput(text="Guarda qui", conversation_id="conv-vis-bad"),
+                cur_bad_log,
+            )
+        assert len(state.requests) == reqs_before
+
+        # Async helper prefers ToolResultContent.result without touching deprecated tool_result
+        class _ModernToolResult:
+            role = "tool_result"
+            tool_call_id = "call-a1"
+            tool_name = "HassTurnOn"
+            result = {"ok": True}
+
+            @property
+            def tool_result(self) -> Any:
+                raise AssertionError("deprecated tool_result must not be accessed")
+
+        async_msgs = await conv_mod._async_chat_log_to_openai_messages(hass, [_ModernToolResult()])
+        assert async_msgs == [
+            {
+                "role": "tool",
+                "tool_call_id": "call-a1",
+                "name": "HassTurnOn",
+                "content": '{"ok": true}',
+            }
+        ]
+    finally:
+        await client.close()
         _cleanup_ha_module(monkeypatch, module_name, had_module)

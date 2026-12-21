@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0] (2026-12-21)
+
+- **Vision / Image Attachments in Home Assistant (`ai_task.py`, `conversation.py`)**: Enable `AITaskEntityFeature.SUPPORT_ATTACHMENTS` (including combined use with `structure` schemas) and `ConversationEntityFeature.SUPPORT_ATTACHMENTS`, with per-turn attachment caching across tool-calling loops, graceful degradation when historical attachments are no longer available on disk, and support for image-only user messages.
+- **Shared Attachment Reader & Validation (`custom_components/ha_agy_bridge/attachments.py`)**: Add dedicated shared module performing non-blocking file reads off the event loop (`O_NONBLOCK` + `S_ISREG` anti-TOCTOU/FIFO checks) with MIME type and magic-bytes validation.
+- **Multimodal Backend & Security Guardrails (`config.py`, `tool_adapter.py`, `warm_pool.py`, `api_openai.py`)**:
+  - Support OpenAI `image_url` base64 data URIs (restricted to `user` role messages).
+  - Materialize attachments into isolated `slot_dir/attachments/` directories (`0o700`/`0o600`, `O_NOFOLLOW`) cleaned up in `finally`.
+  - Enforce SSRF guard (rejecting `http://`, `https://`, `file://`, and `image/svg+xml`), visual prompt-injection guardrails (`SEC-01`/`SEC-11`), and ASGI HTTP `413 Payload Too Large` guard (~20 MiB default).
+  - Configure limits via environment variables `AGY_MAX_ATTACHMENTS_PER_REQUEST`, `AGY_MAX_ATTACHMENT_BYTES`, and `AGY_MAX_TOTAL_ATTACHMENT_BYTES`.
+- **Supported Formats & Default Limits**: **JPEG** (`image/jpeg`/`image/jpg`), **PNG** (`image/png`), **WebP** (`image/webp`), and **GIF** (`image/gif`), defaulting to max **4 images** per request, **5 MiB** per image, and **12 MiB** total per request.
+- **Italiano (Riepilogo `0.4.0`)**: Supporto **Vision / Allegati immagine** in `ai_task` (`AITaskEntityFeature.SUPPORT_ATTACHMENTS`, anche in combinazione con `structure`) e `conversation` (`ConversationEntityFeature.SUPPORT_ATTACHMENTS`, cache di turno nel loop tool-calling, degradazione graceful su allegati storici non più presenti e supporto messaggi solo-immagine); nuovo modulo condiviso `custom_components/ha_agy_bridge/attachments.py` con lettura sicura fuori dall'event loop (`O_NONBLOCK` + `S_ISREG` anti-TOCTOU/FIFO) e validazione MIME + magic bytes; backend multimodale (`config.py`, `tool_adapter.py`, `warm_pool.py`, `api_openai.py`) con data URI base64 `image_url` (solo ruoli `user`), materializzazione isolata in `slot_dir/attachments/` (`0o700`/`0o600`, `O_NOFOLLOW`) rimossa nel `finally`, SSRF guard (rifiuto `http://`/`https://`/`file://` e `image/svg+xml`), guardrail anti-prompt injection visiva (`SEC-01`/`SEC-11`), guardrail ASGI HTTP `413 Payload Too Large` (~20 MiB default) ed env var `AGY_MAX_ATTACHMENTS_PER_REQUEST`, `AGY_MAX_ATTACHMENT_BYTES`, `AGY_MAX_TOTAL_ATTACHMENT_BYTES`. Formati supportati: **JPEG** (`image/jpeg`/`image/jpg`), **PNG** (`image/png`), **WebP** (`image/webp`), **GIF** (`image/gif`); limiti default: max **4 immagini**, **5 MiB** per immagine, **12 MiB** totali per richiesta.
+
 ## 0.3.1
 
 - **Custom Integration fix**: Prefer `ToolResultContent.result` over deprecated `ToolResultContent.tool_result` in `conversation.py` without accessing the deprecated property (silences HA warning and ensures compatibility with Home Assistant `2027.11.0`).

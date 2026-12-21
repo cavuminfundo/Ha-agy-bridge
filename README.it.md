@@ -22,7 +22,8 @@
 - **Auto-Discovery mDNS (`_ha-agy-bridge._tcp.local.`)**: rilevamento automatico in *Impostazioni → Dispositivi e servizi* (senza trasmettere segreti in rete).
 - **API OpenAI-compatible (`/v1/models`, `/v1/chat/completions`, `/health`)**: utilizzabile sia da Home Assistant Assist che da qualsiasi altro client compatibile OpenAI (streaming SSE e non-streaming).
 - **LLM API Native & Streaming Vocale SSE**: controllo delle entità esposte via Assist (o altre LLM API registrate) tramite `ChatLog` nativo con delta in tempo reale (`_attr_supports_streaming = True`, loop tool calling fino a 10 iterazioni) e selettore configurabile `llm_hass_api`.
-- **AI Task Strutturato (`GENERATE_DATA`)**: entità nativa `AgyBridgeAITaskEntity` con supporto a schemi `structure` (`voluptuous-openapi` + validazione JSON sanitizzata) per le automazioni AI di Home Assistant.
+- **Vision & Allegati Immagine (`ai_task` + `conversation`)**: analisi di snapshot telecamere e immagini allegate dall'utente (`JPEG`, `PNG`, `WebP`, `GIF`) sia nelle conversazioni Assist che in `ai_task.generate_data` (anche in combinazione con schemi `structure`), con validazione data URI base64 e materializzazione isolata per slot.
+- **AI Task Strutturato (`GENERATE_DATA`)**: entità nativa `AgyBridgeAITaskEntity` con supporto a schemi `structure` (`voluptuous-openapi` + validazione JSON sanitizzata) e allegati immagine per le automazioni AI di Home Assistant.
 - **Diagnostica & Sensori Stato Bridge**: entità diagnostiche (`connected`, `authenticated`, `ready_slots`, `active_model`) basate su `/health` ogni 30s ed esportazione diagnostica nativa con redazione automatica della `api_key`.
 - **CI/CD & Release HACS Automatiche**: GitHub Actions compila e pubblica immagini multi-arch su GHCR ad ogni push su `main` e crea automaticamente le GitHub Release da `ha_agy_bridge/CHANGELOG.md` ad ogni tag `v*`.
 
@@ -30,8 +31,8 @@
 Home Assistant (Assist / Voice / AI Task)
   └── Custom Integration (ha_agy_bridge)
         ├── Auto-Discovery mDNS (_ha-agy-bridge._tcp.local.)
-        ├── Conversation (streaming SSE + tool calling nativo ChatLog)
-        ├── AI Task (GENERATE_DATA + validazione JSON strutturato)
+        ├── Conversation (streaming SSE + Vision + tool calling nativo ChatLog)
+        ├── AI Task (GENERATE_DATA + Vision + validazione JSON strutturato)
         ├── Entità Diagnostiche (connected, authenticated, ready_slots, active_model)
         └── Client OpenAI-compatible (POST /v1/chat/completions, GET /v1/models, GET /health)
               │
@@ -109,6 +110,36 @@ In **Impostazioni → Dispositivi e servizi → Antigravity Bridge → Configura
 - Scegliere il modello tra quelli restituiti dinamicamente da `GET /v1/models` (`gemini-helium-low` consigliato per bassa latenza vocale).
 - Personalizzare il **System Prompt** opzionale inviato alle conversazioni Assist.
 - Selezionare quali LLM API di Home Assistant (**Controllo di Home Assistant**, `llm_hass_api`) l'agente può usare (default `Assist`; lascia vuoto per modalità solo chat).
+
+### Vision & Allegati Immagine (`ai_task` e `conversation`)
+
+Sia `ai_task` (`AITaskEntityFeature.SUPPORT_ATTACHMENTS`, anche con `structure`) che `conversation` (`ConversationEntityFeature.SUPPORT_ATTACHMENTS`) supportano allegati immagine:
+
+- **Formati supportati**: `JPEG` (`image/jpeg`/`image/jpg`), `PNG` (`image/png`), `WebP` (`image/webp`), `GIF` (`image/gif`).
+- **Limiti predefiniti**: massimo **4** immagini per richiesta, **5 MiB** per singola immagine, **12 MiB** totali per richiesta (più guardrail ASGI HTTP `413 Payload Too Large` a ~20 MiB).
+- **Variabili d'ambiente backend** *(override opzionali)*:
+  - `AGY_MAX_ATTACHMENTS_PER_REQUEST` (default: `4`)
+  - `AGY_MAX_ATTACHMENT_BYTES` (default: `5242880` / 5 MiB)
+  - `AGY_MAX_TOTAL_ATTACHMENT_BYTES` (default: `12582912` / 12 MiB)
+
+#### Esempio: `ai_task.generate_data` con Snapshot Telecamera
+
+```yaml
+action: camera.snapshot
+target:
+  entity_id: camera.ingresso
+data:
+  filename: /media/snapshots/ingresso.jpg
+---
+action: ai_task.generate_data
+data:
+  entity_id: ai_task.antigravity_bridge_ai_task
+  task_name: Analizza snapshot ingresso
+  instructions: Descrivi in una breve frase chi o cosa c'è davanti alla porta d'ingresso.
+  attachments:
+    - media_content_id: media-source://media_source/local/snapshots/ingresso.jpg
+      media_content_type: image/jpeg
+```
 
 ### Aggiornamenti CLI `agy` (`update_policy`)
 

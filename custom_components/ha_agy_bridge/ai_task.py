@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import logging
 import re
 from typing import Any
 
+from .attachments import AttachmentError, async_prepare_chat_log_user_contents
 from .client import (
     AgyAuthError,
     AgyBridgeClient,
@@ -54,6 +56,59 @@ def extract_chat_log_messages(
         content = getattr(item, "content", None)
         if role in ("system", "user", "assistant") and isinstance(content, str) and content.strip():
             messages.append({"role": role, "content": content})
+    cleaned_fallback = (fallback_instructions or "").strip()
+    if not messages and cleaned_fallback:
+        messages.append({"role": "user", "content": cleaned_fallback})
+    return messages
+
+
+async def async_extract_chat_log_messages(
+    hass: Any | None,
+    chat_log: Any,
+    fallback_instructions: str | None = "",
+    fallback_attachments: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert a Home Assistant ChatLog into OpenAI-style messages with image attachments."""
+    items = list(getattr(chat_log, "content", []) or [])
+    user_entries: list[tuple[int, str, Sequence[Any]]] = []
+    for idx, item in enumerate(items):
+        if getattr(item, "role", None) == "user":
+            content = getattr(item, "content", None)
+            text = content if isinstance(content, str) else ""
+            attachments = list(getattr(item, "attachments", None) or [])
+            if text.strip() or attachments:
+                user_entries.append((idx, text, attachments))
+
+    cleaned_fallback_atts = list(fallback_attachments or [])
+    synthetic_user_idx: int | None = None
+    if cleaned_fallback_atts and not any(atts for _, _, atts in user_entries):
+        if user_entries:
+            last_idx, last_text, _ = user_entries[-1]
+            user_entries[-1] = (last_idx, last_text, cleaned_fallback_atts)
+        else:
+            synthetic_user_idx = len(items)
+            user_entries.append(
+                (synthetic_user_idx, fallback_instructions or "", cleaned_fallback_atts)
+            )
+
+    prepared_users = await async_prepare_chat_log_user_contents(hass, user_entries)
+
+    messages: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        role = getattr(item, "role", None)
+        content = getattr(item, "content", None)
+        if role in ("system", "assistant") and isinstance(content, str) and content.strip():
+            messages.append({"role": role, "content": content})
+        elif role == "user" and idx in prepared_users:
+            user_content = prepared_users[idx]
+            if (isinstance(user_content, str) and user_content.strip()) or (
+                isinstance(user_content, list) and user_content
+            ):
+                messages.append({"role": "user", "content": user_content})
+
+    if synthetic_user_idx is not None and synthetic_user_idx in prepared_users:
+        messages.append({"role": "user", "content": prepared_users[synthetic_user_idx]})
+
     cleaned_fallback = (fallback_instructions or "").strip()
     if not messages and cleaned_fallback:
         messages.append({"role": "user", "content": cleaned_fallback})
@@ -144,7 +199,9 @@ if _HAS_HA:
 
         _attr_has_entity_name = True
         _attr_name = None
-        _attr_supported_features = ai_task.AITaskEntityFeature.GENERATE_DATA
+        _attr_supported_features = ai_task.AITaskEntityFeature.GENERATE_DATA | getattr(
+            ai_task.AITaskEntityFeature, "SUPPORT_ATTACHMENTS", 0
+        )
 
         def __init__(self, entry: ConfigEntry) -> None:
             self._entry = entry
@@ -164,9 +221,16 @@ if _HAS_HA:
             """Send the task chat log to the bridge and return text or structured JSON."""
             model = str(self._entry.options.get(CONF_MODEL, DEFAULT_MODEL))
             client: AgyBridgeClient = self._entry.runtime_data
-            messages = extract_chat_log_messages(
-                chat_log, getattr(task, "instructions", None) or ""
-            )
+            hass = getattr(self, "hass", None)
+            try:
+                messages = await async_extract_chat_log_messages(
+                    hass,
+                    chat_log,
+                    getattr(task, "instructions", None) or "",
+                    getattr(task, "attachments", None),
+                )
+            except AttachmentError as exc:
+                raise HomeAssistantError(f"Invalid attachment: {exc}") from exc
             if not messages:
                 raise HomeAssistantError(
                     "No instructions or messages provided for AI task"

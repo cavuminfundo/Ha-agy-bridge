@@ -22,7 +22,8 @@
 - **mDNS Auto-Discovery (`_ha-agy-bridge._tcp.local.`)**: automatic discovery in *Settings → Devices & services* (no secrets broadcast over the network).
 - **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`, `/health`)**: works with Home Assistant Assist and any OpenAI-compatible client (both SSE streaming and non-streaming).
 - **Native Home Assistant LLM API & Real-Time SSE Streaming**: controls exposed entities via Assist (or other registered LLM APIs) using native `ChatLog` streaming deltas (`_attr_supports_streaming = True`, tool calling loop up to 10 iterations) and a configurable `llm_hass_api` selector.
-- **Structured AI Task (`GENERATE_DATA`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation) for Home Assistant AI automations.
+- **Vision & Image Attachments (`ai_task` + `conversation`)**: analyze camera snapshots and user-attached images (`JPEG`, `PNG`, `WebP`, `GIF`) in both Assist conversations and `ai_task.generate_data` (including alongside `structure` schemas), backed by base64 data URI validation and isolated slot materialization.
+- **Structured AI Task (`GENERATE_DATA`)**: native `AgyBridgeAITaskEntity` supporting `structure` schemas (`voluptuous-openapi` + sanitized JSON validation) and image attachments for Home Assistant AI automations.
 - **Bridge Diagnostics & Status Entities**: diagnostic entities (`connected`, `authenticated`, `ready_slots`, `active_model`) polling `/health` every 30s plus native HA diagnostics export with automatic `api_key` redaction.
 - **Automated CI/CD & HACS Releases**: GitHub Actions builds multi-arch GHCR images on `main` and automatically creates GitHub Releases from `ha_agy_bridge/CHANGELOG.md` on `v*` tags.
 
@@ -30,8 +31,8 @@
 Home Assistant (Assist / Voice / AI Task)
   └── Custom Integration (ha_agy_bridge)
         ├── mDNS Auto-Discovery (_ha-agy-bridge._tcp.local.)
-        ├── Conversation (SSE streaming + native ChatLog tool calling)
-        ├── AI Task (GENERATE_DATA + structured JSON validation)
+        ├── Conversation (SSE streaming + Vision + native ChatLog tool calling)
+        ├── AI Task (GENERATE_DATA + Vision + structured JSON validation)
         ├── Diagnostic Entities (connected, authenticated, ready_slots, active_model)
         └── OpenAI-Compatible Client (POST /v1/chat/completions, GET /v1/models, GET /health)
               │
@@ -109,6 +110,36 @@ Under **Settings → Devices & services → Antigravity Bridge → Configure**, 
 - Select any model dynamically returned by `GET /v1/models` (`gemini-helium-low` is recommended for low-latency voice).
 - Set an optional **System Prompt** for Assist conversations.
 - Choose which Home Assistant LLM APIs (**Control Home Assistant**, `llm_hass_api`) the agent can invoke (defaults to `Assist`; leave empty for chat-only mode).
+
+### Vision & Image Attachments (`ai_task` & `conversation`)
+
+Both `ai_task` (`AITaskEntityFeature.SUPPORT_ATTACHMENTS`, including with `structure`) and `conversation` (`ConversationEntityFeature.SUPPORT_ATTACHMENTS`) support image attachments:
+
+- **Supported formats**: `JPEG` (`image/jpeg`/`image/jpg`), `PNG` (`image/png`), `WebP` (`image/webp`), `GIF` (`image/gif`).
+- **Default limits**: up to **4** images per request, **5 MiB** per image, **12 MiB** total attachment payload per request (and an ASGI HTTP `413 Payload Too Large` guard at ~20 MiB).
+- **Backend environment variables** *(optional overrides)*:
+  - `AGY_MAX_ATTACHMENTS_PER_REQUEST` (default: `4`)
+  - `AGY_MAX_ATTACHMENT_BYTES` (default: `5242880` / 5 MiB)
+  - `AGY_MAX_TOTAL_ATTACHMENT_BYTES` (default: `12582912` / 12 MiB)
+
+#### Example: `ai_task.generate_data` with Camera Snapshot
+
+```yaml
+action: camera.snapshot
+target:
+  entity_id: camera.front_door
+data:
+  filename: /media/snapshots/front_door.jpg
+---
+action: ai_task.generate_data
+data:
+  entity_id: ai_task.antigravity_bridge_ai_task
+  task_name: Analyze front door snapshot
+  instructions: Describe who or what is at the front door in one short sentence.
+  attachments:
+    - media_content_id: media-source://media_source/local/snapshots/front_door.jpg
+      media_content_type: image/jpeg
+```
 
 ### `agy` CLI Update Policies (`update_policy`)
 

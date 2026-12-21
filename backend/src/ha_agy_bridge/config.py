@@ -32,6 +32,9 @@ class Settings(BaseModel):
     default_model: str = "gemini-helium-low"
     warm_pool_size: int = Field(default=2, ge=0)
     max_concurrent_requests: int = Field(default=4, ge=1)
+    max_attachments_per_request: int = Field(default=4, ge=1)
+    max_attachment_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
+    max_total_attachment_bytes: int = Field(default=12 * 1024 * 1024, ge=1)
     acquire_timeout_s: float = Field(default=10.0, gt=0)
     request_timeout_s: float = Field(default=60.0, gt=0)
     drain_timeout_s: float = Field(default=15.0, gt=0)
@@ -104,6 +107,9 @@ def load_settings(
         "DEFAULT_MODEL": ("default_model", str),
         "WARM_POOL_SIZE": ("warm_pool_size", int),
         "MAX_CONCURRENT_REQUESTS": ("max_concurrent_requests", int),
+        "AGY_MAX_ATTACHMENTS_PER_REQUEST": ("max_attachments_per_request", int),
+        "AGY_MAX_ATTACHMENT_BYTES": ("max_attachment_bytes", int),
+        "AGY_MAX_TOTAL_ATTACHMENT_BYTES": ("max_total_attachment_bytes", int),
         "API_PORT": ("api_port", int),
         "INGRESS_PORT": ("ingress_port", int),
         "STANDALONE_MODE": ("standalone_mode", _parse_bool),
@@ -142,6 +148,9 @@ def load_settings(
         default_model=str(merged.get("default_model", "gemini-helium-low")),
         warm_pool_size=int(merged.get("warm_pool_size", 2)),
         max_concurrent_requests=int(merged.get("max_concurrent_requests", 4)),
+        max_attachments_per_request=int(merged.get("max_attachments_per_request", 4)),
+        max_attachment_bytes=int(merged.get("max_attachment_bytes", 5 * 1024 * 1024)),
+        max_total_attachment_bytes=int(merged.get("max_total_attachment_bytes", 12 * 1024 * 1024)),
         acquire_timeout_s=float(merged.get("acquire_timeout_s", 10.0)),
         request_timeout_s=float(merged.get("request_timeout_s", 60.0)),
         drain_timeout_s=float(merged.get("drain_timeout_s", 15.0)),

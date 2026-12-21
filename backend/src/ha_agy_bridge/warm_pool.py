@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -23,6 +23,7 @@ from .config import (
     terminate_process_group,
     validate_model,
 )
+from .tool_adapter import ImageAttachment
 
 # ponytail: 2 warm slots on default_model + semaphore-bounded on-demand for other models; upgrade-trigger: multi-model concurrent voice traffic
 
@@ -85,6 +86,32 @@ def _coerce_usage(raw: Any) -> dict[str, int]:
 
 def _is_rate_limit(text: str) -> bool:
     return bool(text and _RATE_LIMIT_RE.search(text))
+
+
+def _write_slot_attachments(slot_dir: Path, attachments: Sequence[ImageAttachment]) -> None:
+    attach_dir = slot_dir / "attachments"
+    if attach_dir.is_symlink():
+        raise ValueError("attachments directory must not be a symlink")
+    attach_dir.mkdir(mode=0o700, exist_ok=True)
+    # Apply chmod explicitly because mkdir mode is masked by the process umask.
+    os.chmod(attach_dir, 0o700)
+    resolved_dir = attach_dir.resolve()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+    for att in attachments:
+        name = att.filename
+        if not name or "/" in name or "\\" in name or ".." in name:
+            raise ValueError(f"Invalid attachment filename: {name!r}")
+        target = attach_dir / name
+        if not target.resolve().is_relative_to(resolved_dir):
+            raise ValueError(f"Attachment path escapes slot dir: {name!r}")
+        fd = os.open(target, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
+            else:
+                os.chmod(target, 0o600)
+            fh.write(att.data)
 
 
 async def _drain_stderr(stream: asyncio.StreamReader | None, buf: bytearray) -> None:
@@ -153,6 +180,8 @@ class WarmPool:
         model: str,
         prompt: str,
         timeout: float | None = None,
+        *,
+        attachments: Sequence[ImageAttachment] | None = None,
     ) -> AsyncIterator[AgyEvent]:
         validated_model = validate_model(model)
         if self._state != PoolState.RUNNING:
@@ -186,6 +215,11 @@ class WarmPool:
                 slot = await self._spawn_slot(validated_model, is_warm=False)
 
             self._active_slots.add(slot)
+            if attachments:
+                try:
+                    await asyncio.to_thread(_write_slot_attachments, slot.slot_dir, attachments)
+                except (OSError, ValueError) as exc:
+                    raise AgyProcessError(f"Failed to prepare attachments: {exc}") from exc
             async for event in self._run_turn(slot, prompt, effective_timeout):
                 yield event
         finally:

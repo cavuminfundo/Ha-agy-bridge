@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -17,7 +17,12 @@ from ha_agy_bridge import __version__
 from .agy_server import AgyServerManager, ServerState
 from .auth import AuthManager
 from .config import Settings, validate_model
-from .tool_adapter import ParsedToolCall, ToolStreamParser, format_messages_to_prompt
+from .tool_adapter import (
+    InvalidAttachmentError,
+    ParsedToolCall,
+    ToolStreamParser,
+    extract_messages_and_attachments,
+)
 from .warm_pool import (
     AgyEvent,
     AgyProcessError,
@@ -129,6 +134,88 @@ async def _prime_stream(
     return None
 
 
+_BODY_TOO_LARGE_JSON = b'{"detail":"Request body too large"}'
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+class _BodySizeLimitMiddleware:
+    """Pure ASGI limit guard that avoids BaseHTTPMiddleware interference with SSE."""
+
+    def __init__(self, app: Any, max_body_bytes: int) -> None:
+        self.app = app
+        self._max_body_bytes = max_body_bytes
+
+    async def _send_413(self, send: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(_BODY_TOO_LARGE_JSON)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": _BODY_TOO_LARGE_JSON})
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"content-length":
+                try:
+                    if int(value) > self._max_body_bytes:
+                        await self._send_413(send)
+                        return
+                except ValueError:
+                    pass
+
+        if scope.get("method") not in _BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        total = 0
+        disconnected_msg: dict[str, Any] | None = None
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                disconnected_msg = message
+                break
+            body = message.get("body", b"")
+            total += len(body)
+            if total > self._max_body_bytes:
+                await self._send_413(send)
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        buffered = b"".join(chunks)
+        sent_buffered = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal sent_buffered, disconnected_msg
+            if not sent_buffered:
+                sent_buffered = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            if disconnected_msg is not None:
+                msg = disconnected_msg
+                disconnected_msg = None
+                return msg
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 def create_openai_app(
     settings: Settings,
     server_mgr: AgyServerManager,
@@ -136,6 +223,11 @@ def create_openai_app(
     auth_mgr: AuthManager,
 ) -> FastAPI:
     app = FastAPI(title="HA-Agy-Bridge OpenAI API", version=__version__)
+    max_body_bytes = max(
+        2 * 1024 * 1024,
+        (settings.max_total_attachment_bytes * 4 // 3) + 4 * 1024 * 1024,
+    )
+    app.add_middleware(_BodySizeLimitMiddleware, max_body_bytes=max_body_bytes)
     expected_key = settings.api_key.get_secret_value()
 
     async def require_bearer(authorization: str | None = Header(default=None)) -> None:
@@ -180,13 +272,25 @@ def create_openai_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         declared_tools = _extract_declared_tool_names(req.tools)
-        prompt = format_messages_to_prompt(req.messages, req.tools)
+        try:
+            prompt, attachments = extract_messages_and_attachments(
+                req.messages,
+                req.tools,
+                max_attachments=settings.max_attachments_per_request,
+                max_attachment_bytes=settings.max_attachment_bytes,
+                max_total_bytes=settings.max_total_attachment_bytes,
+            )
+        except InvalidAttachmentError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         parser = ToolStreamParser(declared_tools)
         completion_id = f"chatcmpl-{uuid4().hex[:16]}"
         created = int(time.time())
 
         # Prime the generator before returning StreamingResponse so acquire errors map to real HTTP status codes.
-        stream_iter = warm_pool.acquire_and_run(model, prompt)
+        if attachments:
+            stream_iter = warm_pool.acquire_and_run(model, prompt, attachments=attachments)
+        else:
+            stream_iter = warm_pool.acquire_and_run(model, prompt)
         first_event = await _prime_stream(stream_iter)
         if first_event is not None and first_event.kind == "error":
             await stream_iter.aclose()

@@ -300,3 +300,181 @@ async def test_chat_completions_error_mapping(
     assert resp.status_code == expected_status
     if expect_retry_after:
         assert resp.headers.get("retry-after") == "2"
+
+
+class _MultimodalFakeWarmPool:
+    def __init__(self, events: list[AgyEvent] | None = None) -> None:
+        self._events = events or [
+            AgyEvent(kind="delta", text="Vedo una lampada."),
+            AgyEvent(kind="result", text="", usage={"input_tokens": 9, "output_tokens": 4}),
+        ]
+        self.calls: list[tuple[str, str, list[Any]]] = []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": PoolState.RUNNING.value,
+            "ready_slots": 1,
+            "busy_slots": 0,
+            "warm_hits": 0,
+            "on_demand_spawns": 0,
+        }
+
+    async def acquire_and_run(
+        self,
+        model: str,
+        prompt: str,
+        timeout: float | None = None,
+        *,
+        attachments: Any = None,
+    ) -> AsyncIterator[AgyEvent]:
+        self.calls.append((model, prompt, list(attachments or [])))
+        for event in self._events:
+            yield event
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_multimodal_forwards_attachments(tmp_path: Path, stream: bool) -> None:
+    import base64
+
+    token = secrets.token_urlsafe(24)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"vision-payload"
+    data_uri = f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"
+    pool = _MultimodalFakeWarmPool()
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Cosa vedi?"},
+                            {"type": "image_url", "image_url": {"url": data_uri}},
+                        ],
+                    }
+                ],
+                "stream": stream,
+            },
+        )
+    assert resp.status_code == 200
+    assert len(pool.calls) == 1
+    model, prompt, attachments = pool.calls[0]
+    assert model == "gemini-helium-low"
+    assert "<attachments>" in prompt
+    assert "[Attached image: attachments/img_01.png (image/png)]" in prompt
+    assert len(attachments) == 1
+    assert attachments[0].filename == "img_01.png"
+    assert attachments[0].mime_type == "image/png"
+    assert attachments[0].data == png_bytes
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.com/camera.jpg",
+        "data:image/png;base64,bm90LWEtcG5n",
+    ],
+)
+async def test_chat_completions_multimodal_rejects_invalid_attachment_400(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    token = secrets.token_urlsafe(24)
+    pool = _MultimodalFakeWarmPool()
+    app = create_openai_app(
+        _make_settings(tmp_path, token),
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "model": "gemini-helium-low",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": bad_url}}]}],
+            },
+        )
+    assert resp.status_code == 400
+    assert pool.calls == []
+
+
+async def test_chat_completions_rejects_oversized_content_length_413(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    settings = Settings(
+        data_dir=tmp_path,
+        home_dir=tmp_path / "home",
+        slots_dir=tmp_path / "slots",
+        agy_bin=tmp_path / "agy",
+        default_model="gemini-helium-low",
+        api_key=SecretStr(token),
+        max_total_attachment_bytes=1024,
+    )
+    pool = _MultimodalFakeWarmPool()
+    app = create_openai_app(
+        settings,
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+    oversized = b"x" * (4 * 1024 * 1024 + 2048)
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(oversized)),
+            },
+            content=oversized,
+        )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "Request body too large"}
+    assert pool.calls == []
+
+
+async def test_chat_completions_rejects_oversized_chunked_body_413(tmp_path: Path) -> None:
+    token = secrets.token_urlsafe(24)
+    settings = Settings(
+        data_dir=tmp_path,
+        home_dir=tmp_path / "home",
+        slots_dir=tmp_path / "slots",
+        agy_bin=tmp_path / "agy",
+        default_model="gemini-helium-low",
+        api_key=SecretStr(token),
+        max_total_attachment_bytes=1024,
+    )
+    pool = _MultimodalFakeWarmPool()
+    app = create_openai_app(
+        settings,
+        FakeServerMgr(),  # type: ignore[arg-type]
+        pool,  # type: ignore[arg-type]
+        FakeAuthMgr(),  # type: ignore[arg-type]
+    )
+
+    async def chunk_stream() -> AsyncIterator[bytes]:
+        chunk = b"y" * (512 * 1024)
+        for _ in range(10):
+            yield chunk
+
+    async with _client_for(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            content=chunk_stream(),
+        )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "Request body too large"}
+    assert pool.calls == []
