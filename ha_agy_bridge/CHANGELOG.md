@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+- **`AgyServerManager` Diagnostics, Restart Hygiene & `DEGRADED` Auto-Recovery (`agy_server.py`)**:
+  - Capture and log bounded `stderr` and exit codes from both `agy server status` (via `proc.communicate()`) and `agy server run` (via a continuous bounded `deque` drainer task preventing pipe deadlocks and unbounded memory growth).
+  - Increase default `startup_timeout_s` (`10.0` -> `25.0` s) and `health_timeout_s` (`5.0` -> `8.0` s) to tolerate transient HAOS CPU/I/O spikes.
+  - Guard against single transient `agy server status` failures while the managed daemon process is still alive via an immediate confirmation re-check before restarting.
+  - Perform a clean best-effort `agy server stop` and `server_tmp` cleanup before relaunching during watchdog restarts (`clean_stop=True`), and terminate timed-out startup processes between retries.
+  - Keep `_watchdog_loop` alive in `DEGRADED` state with periodic recovery attempts every `degraded_retry_interval_s` (`60.0` s default) instead of exiting permanently.
+- **Italiano (Riepilogo `0.6.1`)**: Migliorati diagnostica, igiene dei riavvii e auto-recovery del watchdog di `AgyServerManager` (`agy_server.py`): cattura e log limitato di `stderr` ed exit code per `agy server status` (`communicate()`) e `agy server run` (task drainer asincrono con `deque` limitata anti-deadlock); aumentati `startup_timeout_s` (`10 -> 25` s) e `health_timeout_s` (`5 -> 8` s); doppio check immediato anti-falso positivo su singole cadute transitorie di `status` con processo ancora vivo; `agy server stop` best-effort + pulizia `server_tmp` prima di ogni riavvio del watchdog e cleanup dei processi in timeout; il watchdog non esce più in stato `DEGRADED`, ma ritenta automaticamente il ripristino ogni `60` s.
+
 ## 0.6.0
 
 - **Configurable Per-Request Timeout (`config.py`, `api_openai.py`, `config.yaml`, `const.py`, `config_flow.py`, `client.py`, `conversation.py`, `ai_task.py`)**:
